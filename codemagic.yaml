@@ -2,13 +2,20 @@
 # Docs: https://docs.codemagic.io/yaml-quick-start/building-a-flutter-app/
 # NOTE: Codemagic environment groups must include ADMIN_PUBKEY
 #       in the bro_secrets group for admin login.
+#
+# v1010 (16/dez): Codemagic ficou S? com builds manuais (250 min M2/m?s).
+# Testes e deploy do backend rodam no GitHub Actions (gr?tis, Linux).
+# Build de teste Android ? local (scripts/build_test_apk.ps1, custo zero).
+# Fluxo de release: validar -> merge no main -> iniciar "full-release" manual.
 
 workflows:
   # ============================================
-  # BUILD COMPLETO - Android + iOS
+  # RELEASE COMPLETO ? MANUAL (o bot?o ?nico de release)
+  # Android APK (universal + arm64) + GitHub Release (Brostr/bro) +
+  # Zapstore + iOS TestFlight. S? iniciar depois de validar tudo.
   # ============================================
   full-release:
-    name: Android + iOS (Testers)
+    name: Release completo (Android + iOS + GitHub + Zapstore)
     max_build_duration: 120
     instance_type: mac_mini_m2
 
@@ -31,21 +38,13 @@ workflows:
       ios_signing:
         distribution_type: app_store
         bundle_identifier: app.brostr
-      flutter: 3.35.7
-      xcode: 26.5
+      flutter: 3.47.9
+      xcode: 26.5 # Xcode 27 so depois de confirmar no iPhone o build com UIScene (998): sem UIScene o app cai ao abrir no iOS 27
       cocoapods: default
       java: 17
       
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        # release/* agora dispara SOMENTE o workflow ios-testers (iOS/TestFlight).
-        # Mantido aqui apenas main/master para o build completo Android + iOS.
-        - pattern: 'main'
-          include: true
-        - pattern: 'master'
-          include: true
+
+    triggering: {}
       
     scripts:
       - name: Generate env.json from CI variables
@@ -288,8 +287,13 @@ workflows:
   # Dispara automaticamente em push para release/*
   # NAO builda APK/Android. NAO envia para a App Store (so TestFlight).
   # ============================================
-  ios-testers:
-    name: iOS TestFlight (release/*)
+
+  # ============================================
+  # TESTE INTERNO iOS (TestFlight) ? MANUAL
+  # S? iOS. N?o builda Android. N?o publica na App Store.
+  # ============================================
+  internal-test-ios:
+    name: Teste Interno iOS (TestFlight)
     max_build_duration: 90
     instance_type: mac_mini_m2
 
@@ -307,138 +311,9 @@ workflows:
       ios_signing:
         distribution_type: app_store
         bundle_identifier: app.brostr
-      flutter: 3.35.7
-      xcode: 26.5
+      flutter: 3.47.9
+      xcode: 26.5 # Xcode 27 so depois de confirmar no iPhone o build com UIScene (998): sem UIScene o app cai ao abrir no iOS 27
       cocoapods: default
-
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: 'release/*'
-          include: true
-
-    scripts:
-      - name: Generate env.json from CI variables
-        script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
-
-      - name: Decode GoogleService-Info.plist
-        script: echo "$GOOGLE_SERVICE_INFO_PLIST" | base64 --decode > "$CM_BUILD_DIR/ios/Runner/GoogleService-Info.plist"
-
-      - name: Get Flutter packages
-        # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
-        script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
-
-      - name: Race test suite - GATE de release (24 testes)
-        # v778: nenhum release sai sem a bateria de corrida verde (regra da casa:
-        # teste so conta quando roda no CI). Falha aqui ABORTA o build antes de
-        # assinar/publicar qualquer coisa (APK, TestFlight, Zapstore).
-        script: flutter test test/race test/integration --reporter expanded
-
-      - name: Neutralize breez spark passkey (unused; breaks CocoaPods)
-        script: |
-          set -e
-          # Bro uses mnemonic (BIP-39) seeds, not passkeys. The breez_sdk_spark_flutter
-          # 0.19.2 passkey plugin only compiles under SwiftPM; under CocoaPods it fails
-          # (missing PasskeyPRFHelperObjC module + optional-unwrap errors). Replace the
-          # passkey Swift files with a build-time stub that keeps plugin registration
-          # (pluginClass BreezSdkSparkPasskeyPlugin) valid. Runs after each pub-cache clone.
-          STUB="$CM_BUILD_DIR/ios/patches/BreezSdkSparkPasskeyPlugin.swift"
-          count=0
-          for d in "$HOME/.pub-cache/git/breez-sdk-spark-flutter-"*/ios/Classes; do
-            [ -d "$d" ] || continue
-            if [ -f "$d/BreezSdkSparkPasskeyPlugin.swift" ]; then
-              echo "Stubbing passkey in $d"
-              cp "$STUB" "$d/BreezSdkSparkPasskeyPlugin.swift"
-              printf '// Build-time stub (unused passkey core).\nimport Foundation\n' > "$d/PasskeyAssertionCore.swift"
-              count=$((count+1))
-            fi
-          done
-          echo "passkey stub complete (dirs=$count)"
-
-      - name: Install CocoaPods
-        script: |
-          cd ios
-          # v820g: flake de rede do CDN do CocoaPods (trunk) no builder
-          # Codemagic derrubou o build de 17/11 (18 erros 'Failed sending
-          # data to the peer'). Transitório: 3 tentativas com backoff.
-          for i in 1 2 3; do
-            pod install && break
-            echo "pod install falhou (tentativa $i/3) — aguardando 30s..."
-            sleep 30
-          done
-          test -d Runner.xcworkspace
-
-      - name: Set up iOS code signing
-        script: xcode-project use-profiles --project ios/Runner.xcodeproj
-
-      - name: Build iOS
-        # v826 (19/11): numero por TEMPO — monotono em qualquer branch (a
-        # contagem de commits variava por branch e o TestFlight escondia o
-        # build novo; pego pela dona). 2000000000 + segundos desde 28/09/2026.
-        script: |
-          BUILD_NUMBER=$(( 2000000000 + $(date +%s) - 1790553600 ))
-          echo "iOS build number FINAL: $BUILD_NUMBER (tempo, monotono)"
-          cd ios
-          agvtool new-version -all "$BUILD_NUMBER"
-          cd ..
-          flutter build ipa --release --dart-define-from-file=env.json --export-options-plist=/Users/builder/export_options.plist
-
-    artifacts:
-      - build/ios/ipa/*.ipa
-
-    publishing:
-      app_store_connect:
-        auth: integration
-        submit_to_testflight: true
-        submit_to_app_store: false
-      email:
-        recipients:
-          - your-email@example.com  # TODO: configure
-        notify:
-          success: true
-          failure: true
-
-  # ============================================
-  # BUILD DE TESTE INTERNO (Android APK + iOS TestFlight)
-  # v790: dispara em push para test/* (ex: test/v790).
-  # NAO publica no GitHub Release, NAO toca no Zapstore — usuários
-  # externos NUNCA veem esse build (incidente 13/11: v789 quebrado
-  # foi parar no release público antes de ser testado).
-  # - Android: APK assinado fica só como ARTIFACT no painel do
-  #   Codemagic — baixa e instala via USB nos celulares de teste.
-  # - iOS: vai pro TestFlight (testadores INTERNOS apenas — o grupo
-  #   externo "Beta Público" NÃO está configurado aqui).
-  # Fluxo da casa: commit → push test/vXXX → validação local → iniciar
-  # manualmente este workflow → testa nos 3 celulares → só depois push no
-  # main (que dispara o full-release público).
-  # ============================================
-  internal-test:
-    name: Teste Interno (APK artifact + TestFlight)
-    max_build_duration: 120
-    instance_type: mac_mini_m2
-
-    cache:
-      cache_paths:
-        - $HOME/.pub-cache
-        - $HOME/.gradle/caches
-        - $CM_BUILD_DIR/ios/Pods
-
-    integrations:
-      app_store_connect: Bro App
-
-    environment:
-      groups:
-        - bro_secrets
-      android_signing:
-        - bro_keystore_v2
-      ios_signing:
-        distribution_type: app_store
-        bundle_identifier: app.brostr
-      flutter: 3.35.7
-      xcode: 26.5
-      cocoapods: default
-      java: 17
 
     # Build interno somente manual: pushes de correção não consomem minutos
     # macOS nem publicam um TestFlight antes da validação local.
@@ -448,16 +323,9 @@ workflows:
       - name: Generate env.json from CI variables
         script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
 
-      - name: Decode google-services.json
-        script: echo "$GOOGLE_SERVICES_JSON" | base64 --decode > "$CM_BUILD_DIR/android/app/google-services.json"
-
       - name: Get Flutter packages
         # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
         script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
-
-      - name: Race test suite - GATE (v778)
-        # Mesmo gate do release: build de teste também não sai com suíte vermelha.
-        script: flutter test test/race test/integration --reporter expanded
 
       - name: Neutralize breez spark passkey (unused; breaks CocoaPods)
         script: |
@@ -479,9 +347,6 @@ workflows:
             fi
           done
           echo "passkey stub complete (dirs=$count)"
-
-      - name: Build APK Release (artifact interno — sem publicação)
-        script: flutter build apk --release --dart-define-from-file=env.json
 
       - name: Decode GoogleService-Info.plist
         script: echo "$GOOGLE_SERVICE_INFO_PLIST" | base64 --decode > "$CM_BUILD_DIR/ios/Runner/GoogleService-Info.plist"
@@ -513,7 +378,6 @@ workflows:
           flutter build ipa --release --dart-define-from-file=env.json --export-options-plist=/Users/builder/export_options.plist
 
     artifacts:
-      - build/**/outputs/**/*.apk
       - build/ios/ipa/*.ipa
 
     publishing:
@@ -534,9 +398,15 @@ workflows:
   # NAO builda iOS / nao toca no TestFlight. Publica universal + arm64
   # no repo Brostr/bro e marca como latest (fonte do Zapstore).
   # ============================================
-  android-public-release:
-    name: Android APK -> GitHub Release (latest)
-    max_build_duration: 90
+
+  # ============================================
+  # TESTE INTERNO Android (APK artifact) ? MANUAL
+  # S? Android. N?o builda iOS. N?o publica em lugar nenhum.
+  # Preferir o build local (scripts/build_test_apk.ps1, custo zero).
+  # ============================================
+  internal-test-android:
+    name: Teste Interno Android (APK artifact)
+    max_build_duration: 60
     instance_type: mac_mini_m2
 
     cache:
@@ -544,20 +414,18 @@ workflows:
         - $HOME/.pub-cache
         - $HOME/.gradle/caches
 
+
     environment:
       groups:
         - bro_secrets
       android_signing:
         - bro_keystore_v2
-      flutter: 3.35.7
+      flutter: 3.47.9
       java: 17
 
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: 'apk/*'
-          include: true
+    # Build interno somente manual: pushes de correção não consomem minutos
+    # macOS nem publicam um TestFlight antes da validação local.
+    triggering: {}
 
     scripts:
       - name: Generate env.json from CI variables
@@ -570,230 +438,24 @@ workflows:
         # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
         script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
 
-      - name: Race test suite - GATE de release (24 testes)
-        # v778: nenhum release sai sem a bateria de corrida verde (regra da casa:
-        # teste so conta quando roda no CI). Falha aqui ABORTA o build antes de
-        # assinar/publicar qualquer coisa (APK, TestFlight, Zapstore).
-        script: flutter test test/race test/integration --reporter expanded
-
-      - name: Build APK Release (Android)
+      - name: Build APK Release (artifact interno — sem publicação)
         script: flutter build apk --release --dart-define-from-file=env.json
-
-      - name: Publish APK to GitHub Release
-        script: |
-          set -e
-          # Token com escrita no Brostr/bro vem do grupo "Brostr" (variavel Brostr),
-          # sobrepondo o GH_TOKEN antigo (bro_secrets, so leitura).
-          if [ -n "$Brostr" ]; then GH_TOKEN="$Brostr"; export GH_TOKEN; fi
-          if [ -z "$GH_TOKEN" ]; then
-            echo "⚠️  GH_TOKEN not set in bro_secrets — skipping GitHub release."
-            exit 0
-          fi
-          # Install gh CLI if missing
-          if ! command -v gh >/dev/null 2>&1; then
-            brew install gh
-          fi
-          REPO="Brostr/bro"
-          # Validar o token ANTES de publicar. Se estiver inválido/expirado ou
-          # sem acesso ao repo, PULAR a publicação com aviso claro em vez de
-          # derrubar o build inteiro (os APKs já foram gerados como artefatos).
-          export GH_TOKEN
-          if ! GH_USER=$(gh api user --jq .login 2>/tmp/gh_err); then
-            echo "⚠️  GH_TOKEN inválido/expirado ou sem acesso (HTTP 401)."
-            echo "    Detalhe: $(cat /tmp/gh_err)"
-            echo "    → Gere um token com permissão Contents: Read and write em $REPO"
-            echo "      e atualize GH_TOKEN no grupo bro_secrets do Codemagic."
-            echo "⏭️  Pulando publicação no GitHub — build NÃO será marcado como falho."
-            exit 0
-          fi
-          echo "🔑 Autenticado no GitHub como: $GH_USER"
-          # Confirmar que o token enxerga o repo alvo (evita 401/404 depois)
-          if ! gh api "repos/$REPO" --jq .full_name >/tmp/gh_repo 2>/tmp/gh_err; then
-            echo "⚠️  O token '$GH_USER' NÃO tem acesso a $REPO."
-            echo "    Detalhe: $(cat /tmp/gh_err)"
-            echo "    → Confirme que $GH_USER é colaborador de $REPO e que o token"
-            echo "      (fine-grained) inclui esse repositório com Contents: write."
-            echo "⏭️  Pulando publicação no GitHub — build NÃO será marcado como falho."
-            exit 0
-          fi
-          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
-          TAG="v${VERSION}"
-          APK_SRC="build/app/outputs/flutter-apk/app-release.apk"
-          APK_LATEST="bro-latest.apk"
-          APK_VERSIONED="bro-${TAG}.apk"
-          cp "$APK_SRC" "$APK_LATEST"
-          cp "$APK_SRC" "$APK_VERSIONED"
-          # Build a TRUE arm64-v8a-only APK for Zapstore (~135MB).
-          echo "📦 Building arm64-v8a APK for Zapstore..."
-          flutter build apk --release --split-per-abi --dart-define-from-file=env.json
-          APK_ARM64="bro-${TAG}-arm64-v8a.apk"
-          cp "build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" "$APK_ARM64"
-          echo "🚀 Publishing $TAG to $REPO..."
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release $TAG exists, uploading/replacing assets..."
-            gh release upload "$TAG" "$APK_LATEST" "$APK_VERSIONED" "$APK_ARM64" --repo "$REPO" --clobber
-            gh release edit "$TAG" --repo "$REPO" --latest
-          else
-            gh release create "$TAG" "$APK_LATEST" "$APK_VERSIONED" "$APK_ARM64" \
-              --repo "$REPO" \
-              --title "Bro $TAG" \
-              --notes "Build automático via Codemagic. APK assinado com keystore v2." \
-              --latest
-          fi
-          echo "✅ GitHub release published: https://github.com/$REPO/releases/tag/$TAG"
-
-      - name: Publish to Zapstore
-        script: |
-          if [ -z "$ZAPSTORE_NSEC" ]; then
-            echo "⏭️  ZAPSTORE_NSEC não configurado (grupo bro_secrets) — pulando Zapstore."
-            exit 0
-          fi
-          set -e
-          ZSP=/tmp/zsp
-          if [ ! -x "$ZSP" ]; then
-            curl -sSL -o "$ZSP" "https://github.com/zapstore/zsp/releases/download/v0.4.17/zsp-0.4.17-darwin-arm64"
-            chmod +x "$ZSP"
-          fi
-          echo "⚡ Publicando no Zapstore a partir da release do GitHub..."
-          if [ -n "$Brostr" ]; then
-            export GITHUB_TOKEN="$Brostr"
-          elif [ -n "$GH_TOKEN" ]; then
-            export GITHUB_TOKEN="$GH_TOKEN"
-          else
-            unset GITHUB_TOKEN GH_TOKEN
-          fi
-          echo "🔗 Renovando prova de identidade (cert ↔ npub)..."
-          echo "   keystore: ${CM_KEYSTORE_PATH:-VAZIO!} | keytool: $(command -v keytool || echo AUSENTE)"
-          if [ -n "$CM_KEYSTORE_PATH" ] && [ -f "$CM_KEYSTORE_PATH" ]; then
-            KEY12=/tmp/release_proof.p12
-            rm -f "$KEY12"
-            keytool -importkeystore -srckeystore "$CM_KEYSTORE_PATH" \
-              -destkeystore "$KEY12" -deststoretype PKCS12 \
-              -srcstorepass "$CM_KEYSTORE_PASSWORD" -deststorepass "$CM_KEYSTORE_PASSWORD" \
-              -noprompt
-            if [ ! -s "$KEY12" ]; then
-              echo "❌ conversão JKS→PKCS12 falhou (p12 vazio)"; exit 1
-            fi
-            SIGN_WITH="$ZAPSTORE_NSEC" KEYSTORE_PASSWORD="$CM_KEYSTORE_PASSWORD" \
-              "$ZSP" identity --link-key "$KEY12" --link-key-expiry 1y --offline --json > /tmp/proof_event.json
-            if [ ! -s /tmp/proof_event.json ]; then
-              echo "❌ evento de prova vazio"; exit 1
-            fi
-            pip3 install --quiet --user websocket-client 2>/dev/null || pip3 install --quiet --break-system-packages websocket-client
-            echo "aW1wb3J0IGpzb24sIHdlYnNvY2tldApldiA9IGpzb24ubG9hZChvcGVuKCIvdG1wL3Byb29mX2V2ZW50Lmpzb24iKSkKYXNzZXJ0IGV2LmdldCgic2lnIiksICJ1bnNpZ25lZCBwcm9vZiBldmVudCIKb2sgPSAwCmZvciB1cmwgaW4gWyJ3c3M6Ly9yZWxheS5wcmltYWwubmV0IiwgIndzczovL3JlbGF5LmRhbXVzLmlvIiwgIndzczovL3JlbGF5LnphcHN0b3JlLmRldiJdOgogICAgdHJ5OgogICAgICAgIHdzID0gd2Vic29ja2V0LmNyZWF0ZV9jb25uZWN0aW9uKHVybCwgdGltZW91dD0xNSkKICAgICAgICB3cy5zZW5kKGpzb24uZHVtcHMoWyJFVkVOVCIsIGV2XSkpCiAgICAgICAgd3MuY2xvc2UoKQogICAgICAgIG9rICs9IDEKICAgICAgICBwcmludCgicHJvb2YgcHVibGlzaGVkIHRvIiwgdXJsKQogICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogICAgICAgIHByaW50KCJmYWlsZWQiLCB1cmwsICI6IiwgZSkKYXNzZXJ0IG9rID49IDEsICJubyByZWxheSBhY2NlcHRlZCB0aGUgcHJvb2YiCg==" | base64 -d > /tmp/pub_ev.py
-            python3 /tmp/pub_ev.py
-          fi
-          SIGN_WITH="$ZAPSTORE_NSEC" "$ZSP" publish zapstore.yaml --quiet
-          echo "✅ Zapstore atualizado"
 
     artifacts:
       - build/**/outputs/**/*.apk
 
-    publishing:
-      email:
-        recipients:
-          - your-email@example.com  # TODO: configure
-        notify:
-          success: true
-          failure: true
-
   # ============================================
-  # DISTRIBUIO PARA TESTERS (SEM LOJA)
-  # Gera APK release assinado para Android
-  # MANUAL - Use apenas se precisar s do APK
-  # ============================================
-  testers-build:
-    name: Android APK (Manual)
-    max_build_duration: 60
-    instance_type: mac_mini_m2
-    
-    environment:
-      groups:
-        - bro_secrets
-      android_signing:
-        - bro_keystore_v2
-      flutter: 3.35.7
-      java: 17
-      
-    scripts:
-      - name: Generate env.json from CI variables
-        script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
-
-      - name: Decode google-services.json
-        script: echo "$GOOGLE_SERVICES_JSON" | base64 --decode > "$CM_BUILD_DIR/android/app/google-services.json"
-
-      - name: Get Flutter packages
-        # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
-        script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
-        
-      - name: Build APK Release (para distribuir)
-        script: flutter build apk --release --dart-define-from-file=env.json
-        
-    artifacts:
-      - build/**/outputs/**/*.apk
-      
-    publishing:
-      email:
-        recipients:
-          - your-email@example.com  # TODO: configure
-        notify:
-          success: true
-          failure: true
-
-  # ============================================
-  # ANDROID - Google Play Store
-  # MANUAL - Requer credenciais do Google Play configuradas
-  # ============================================
-  android-release:
-    name: Android Play Store (Manual)
-    max_build_duration: 60
-    instance_type: mac_mini_m2
-    
-    environment:
-      groups:
-        - google_play_credentials
-        - bro_secrets
-      android_signing:
-        - bro_keystore_v2
-      flutter: 3.35.7
-      java: 17
-      
-    scripts:
-      - name: Decode google-services.json
-        script: echo "$GOOGLE_SERVICES_JSON" | base64 --decode > "$CM_BUILD_DIR/android/app/google-services.json"
-
-      - name: Get Flutter packages
-        # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
-        script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
-        
-      - name: Generate env.json from CI variables
-        script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
-
-      - name: Build APK Release
-        script: flutter build apk --release --dart-define-from-file=env.json
-        
-      - name: Build AAB (release for Play Store)
-        script: flutter build appbundle --release --dart-define-from-file=env.json
-        
-    artifacts:
-      - build/**/outputs/**/*.apk
-      - build/**/outputs/**/*.aab
-      - build/**/outputs/**/mapping.txt
-      
-    publishing:
-      google_play:
-        credentials: $GCLOUD_SERVICE_ACCOUNT_CREDENTIALS
-        track: internal
-        submit_as_draft: true
-
-  # ============================================
-  # iOS - TestFlight / App Store
-  # MANUAL - Use full-release para builds automticos
+  # iOS App Store + TestFlight ? MANUAL
   # ============================================
   ios-release:
-    name: iOS TestFlight (Manual)
+    name: iOS App Store + TestFlight (Manual)
     max_build_duration: 90
     instance_type: mac_mini_m2
+
+    cache:
+      cache_paths:
+        - $HOME/.pub-cache
+        - $CM_BUILD_DIR/ios/Pods
     
     integrations:
       app_store_connect: Bro App
@@ -805,8 +467,8 @@ workflows:
       ios_signing:
         distribution_type: app_store
         bundle_identifier: app.brostr
-      flutter: 3.35.7
-      xcode: 26.5
+      flutter: 3.47.9
+      xcode: 26.5 # Xcode 27 so depois de confirmar no iPhone o build com UIScene (998): sem UIScene o app cai ao abrir no iOS 27
       cocoapods: default
           
     scripts:
@@ -859,31 +521,25 @@ workflows:
   # ============================================
   # DEBUG BUILD (para desenvolvimento)
   # ============================================
-  debug-build:
-    name: Debug Build
+
+  # ============================================
+  # Android Play Store (AAB) ? MANUAL
+  # ============================================
+  android-release:
+    name: Android Play Store (Manual)
     max_build_duration: 60
     instance_type: mac_mini_m2
     
     environment:
       groups:
+        - google_play_credentials
         - bro_secrets
-      flutter: 3.35.7
-      xcode: 26.5
+      android_signing:
+        - bro_keystore_v2
+      flutter: 3.47.9
       java: 17
       
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: 'develop'
-          include: true
-        - pattern: 'feature/*'
-          include: true
-          
     scripts:
-      - name: Generate env.json from CI variables
-        script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
-
       - name: Decode google-services.json
         script: echo "$GOOGLE_SERVICES_JSON" | base64 --decode > "$CM_BUILD_DIR/android/app/google-services.json"
 
@@ -891,109 +547,27 @@ workflows:
         # v692: o cache de pub revive clones git MORTOS (breez-sdk-liquid-flutter saiu do ar -> pub get quebrava no CI 03/11). Remover antes de resolver.
         script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
         
-      - name: Analyze code
-        script: flutter analyze --no-fatal-infos --no-fatal-warnings || true
+      - name: Generate env.json from CI variables
+        script: printf '{"BREEZ_API_KEY":"%s","PLATFORM_LIGHTNING_ADDRESS":"%s","BACKEND_URL":"%s","ADMIN_PUBKEY":"%s"}' "$BREEZ_API_KEY" "$PLATFORM_LIGHTNING_ADDRESS" "$BACKEND_URL" "$ADMIN_PUBKEY" > "$CM_BUILD_DIR/env.json"
+
+      - name: Build APK Release
+        script: flutter build apk --release --dart-define-from-file=env.json
         
-      - name: Build Android Debug
-        script: flutter build apk --debug --dart-define-from-file=env.json
+      - name: Build AAB (release for Play Store)
+        script: flutter build appbundle --release --dart-define-from-file=env.json
         
     artifacts:
       - build/**/outputs/**/*.apk
+      - build/**/outputs/**/*.aab
+      - build/**/outputs/**/mapping.txt
+
+    publishing:
+      google_play:
+        credentials: $GCLOUD_SERVICE_ACCOUNT_CREDENTIALS
+        track: internal
+        submit_as_draft: true
 
   # ============================================
-  # BACKEND -> Fly.io (bro-api)
-  # Dispara quando algo em backend/ muda. Deploya o servidor Node no Fly.io
-  # sem depender da máquina local (o antivírus local apagava o flyctl).
-  # Requer FLY_API_TOKEN no grupo de segredos (Personal/Org access token).
+  # iOS - TestFlight / App Store
+  # MANUAL - Use full-release para builds automticos
   # ============================================
-  backend-deploy-flyio:
-    name: Backend -> Fly.io (bro-api)
-    max_build_duration: 30
-    instance_type: mac_mini_m2
-
-    environment:
-      groups:
-        - bro_secrets
-
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: 'main'
-          include: true
-        - pattern: 'master'
-          include: true
-
-    scripts:
-      - name: Install flyctl
-        script: |
-          curl -L https://fly.io/install.sh | sh
-          export FLYCTL_INSTALL="$HOME/.fly"
-          export PATH="$FLYCTL_INSTALL/bin:$PATH"
-          flyctl version
-
-      - name: Deploy backend to Fly.io
-        script: |
-          export PATH="$HOME/.fly/bin:$PATH"
-          # v803b: so deploya se backend/ mudou neste push. Sem isso, TODO push
-          # no main deployava o backend a toa (mesmo mudando so app Flutter).
-          CHANGED=$(git diff --name-only HEAD~1 HEAD -- backend/ 2>/dev/null || echo '')
-          if [ -z "$CHANGED" ]; then
-            echo "backend/ nao mudou neste push — pulando deploy (v803b)."
-            exit 0
-          fi
-          echo "backend/ mudou: $CHANGED"
-          # v658: limpeza AGRESSIVA do token. Além de espaços/quebras de linha,
-          # copiar/colar do dashboard pode trazer caracteres invisíveis (BOM,
-          # zero-width space, non-breaking space) que quebram a validação do
-          # macaroon. Removemos TUDO que não é caractere imprimível.
-          FLY_API_TOKEN="$(printf '%s' "$FLY_API_TOKEN" | LC_ALL=C tr -cd '[:graph:]')"
-          if [ -z "$FLY_API_TOKEN" ]; then
-            echo "⚠️  FLY_API_TOKEN não configurado no grupo bro_secrets — pulando deploy."
-            exit 0
-          fi
-          echo "🔑 FLY_API_TOKEN presente (${#FLY_API_TOKEN} chars, prefixo ${FLY_API_TOKEN:0:5}...)"
-          # Validar o token ANTES de tentar o deploy — falha clara se inválido.
-          export FLY_ACCESS_TOKEN="$FLY_API_TOKEN"
-          echo "🔎 Validando token com 'flyctl auth whoami'..."
-          if ! flyctl auth whoami --access-token "$FLY_API_TOKEN"; then
-            echo "❌ Token INVÁLIDO ou sem permissão. Gere um novo em:"
-            echo "   Fly dashboard → org 'Personal' → Tokens → 'Create Organization Token'"
-            echo "   e atualize FLY_API_TOKEN no Codemagic (grupo bro_secrets)."
-            exit 1
-          fi
-          echo "✅ Token válido — iniciando deploy"
-          flyctl deploy -a bro-api --config backend/fly.toml --dockerfile backend/Dockerfile --remote-only --access-token "$FLY_API_TOKEN"
-
-  # ============================================
-  # RACE TEST SUITE (rapido, sem build nativo)
-  # v778: feedback em TODO push (main, develop, feature/*, release/*).
-  # Nao substitui o gate dentro dos workflows de release - roda de novo la.
-  # Usa mocks (test/fixtures/) - nao precisa de segredos nem env.json.
-  # ============================================
-  race-tests:
-    name: Race Test Suite (24 testes)
-    max_build_duration: 30
-    instance_type: mac_mini_m2
-
-    environment:
-      flutter: 3.35.7
-
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        # v803b: main/master FORA do race-tests. O gate roda de novo dentro de
-        # cada workflow de release, entao rodar aqui era duplicado (2x os mesmos
-        # 24 testes por push). Fica so pra branches de desenvolvimento.
-        - pattern: 'develop'
-          include: true
-        - pattern: 'feature/*'
-          include: true
-
-    scripts:
-      - name: Get Flutter packages
-        script: rm -rf "$HOME/.pub-cache/git/breez-sdk-liquid-flutter"* 2>/dev/null; flutter pub get
-
-      - name: Run race + integration suite
-        script: flutter test test/race test/integration --reporter expanded

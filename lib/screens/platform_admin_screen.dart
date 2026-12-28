@@ -1,4 +1,6 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:provider/provider.dart';
@@ -12,9 +14,228 @@ import '../services/api_service.dart';
 import '../services/brix_service.dart';
 import '../services/lnaddress_service.dart';
 import '../providers/order_provider.dart';
+import '../models/order.dart';
 import '../providers/breez_provider.dart';
 import '../config.dart';
 import 'dispute_detail_screen.dart';
+
+/// v996: toda disputa aberta antes de 01/12/2026 já foi decidida pela admin;
+/// os relays perderam esses registros. Só exibição: nada é publicado nem pago.
+///
+/// v1010 (D2): a regra só vale se a ORDEM também é anterior a 01/12. Um aviso
+/// de disputa com `createdAt` antigo para uma ordem nova não esconde a disputa.
+@visibleForTesting
+bool disputaJaEncerrada(String? criadaEm, {String? ordemCriadaEm}) {
+  final data = DateTime.tryParse(criadaEm ?? '');
+  if (data == null || !data.isBefore(DateTime(2026, 12, 1))) return false;
+  final ordem = DateTime.tryParse(ordemCriadaEm ?? '');
+  if (ordem != null && !ordem.isBefore(DateTime(2026, 12, 1))) return false;
+  return true;
+}
+
+/// v1010 (D2): partes autenticadas de um aviso de disputa.
+///
+/// O conteúdo do aviso (kind 1 / 30080) é assinado por quem o publicou, mas
+/// `userPubkey`/`provider_id`/`createdAt` são livres. Um aviso forjado com as
+/// pubkeys do atacante e data antiga movia a disputa para "Resolvidas" (ou
+/// "legado") e ela sumia das "Abertas". Aqui as partes vêm de fonte
+/// autenticada: o 30078 assinado pelo dono e o aceite canônico (watchtower).
+///
+/// - aviso de quem não é parte (com as duas partes conhecidas) → null (ignorar);
+/// - partes conhecidas substituem as do conteúdo;
+/// - sem fonte autenticada → devolve o aviso como veio (não esconde nada).
+@visibleForTesting
+Map<String, dynamic>? disputaAutenticada(
+  Map<String, dynamic> dispute, {
+  String? donoDaOrdem,
+  String? provedorCanonico,
+  String? ordemCriadaEm,
+}) {
+  final hex64 = RegExp(r'^[0-9a-f]{64}$');
+  final opener = (dispute['openerPubkey'] as String? ?? '').toLowerCase();
+  final dono = (donoDaOrdem ?? '').toLowerCase();
+  final provedor = (provedorCanonico ?? '').toLowerCase();
+  final temDono = hex64.hasMatch(dono);
+  final temProvedor = hex64.hasMatch(provedor);
+  if (!temDono && !temProvedor) return dispute;
+
+  final ehParte = (temDono && opener == dono) || (temProvedor && opener == provedor);
+  if (!ehParte && temDono && temProvedor) return null;
+
+  final out = Map<String, dynamic>.from(dispute);
+  if (temDono) out['userPubkey'] = dono;
+  if (temProvedor) {
+    out['provider_id'] = provedor;
+    out['openedBy'] = opener == provedor ? 'provider' : 'user';
+  }
+  out['donoAutenticado'] = temDono;
+  if (ordemCriadaEm != null && ordemCriadaEm.isNotEmpty) {
+    out['ordemCriadaEm'] = ordemCriadaEm;
+  }
+  return out;
+}
+
+/// v1010 (C47b): nível 2 estrito (ROADMAP_NOV2026 L86).
+///
+/// Só fecha a disputa pelo status da ordem quando o evento MAIS RECENTE é:
+/// - `completed` assinado pelo COMPRADOR autenticado da ordem, ou
+/// - `completed`/`cancelled` assinado pelo ADMIN (decisão terminal válida).
+/// `liquidated` (liquidação ordinária de 36h), `cancelled` do comprador,
+/// `completed` do provedor, status não-terminal, empate divergente ou autor
+/// desconhecido → null: a disputa segue aberta.
+@visibleForTesting
+String? nivel2StatusAutoritativo(
+  List<({String status, String author, int createdAt})> eventos, {
+  String? comprador,
+  String? admin,
+}) {
+  const terminais = {'completed', 'cancelled'};
+  if (eventos.isEmpty) return null;
+  var maxTs = eventos.first.createdAt;
+  for (final e in eventos) {
+    if (e.createdAt > maxTs) maxTs = e.createdAt;
+  }
+  String? status;
+  for (final e in eventos.where((e) => e.createdAt == maxTs)) {
+    if (!terminais.contains(e.status)) return null;
+    if (status != null && status != e.status) return null;
+    status = e.status;
+    final autor = e.author.toLowerCase();
+    final ehComprador = comprador != null &&
+        comprador.isNotEmpty &&
+        autor == comprador.toLowerCase();
+    final ehAdmin =
+        admin != null && admin.isNotEmpty && autor == admin.toLowerCase();
+    final autorizado =
+        e.status == 'completed' ? (ehComprador || ehAdmin) : ehAdmin;
+    if (!autorizado) return null;
+  }
+  return status;
+}
+
+/// v1010 (C47b): aplica a regra estrita do nível 2 a um aviso já autenticado
+/// por [disputaAutenticada]. O comprador só conta quando veio de fonte
+/// autenticada (`donoAutenticado`); o admin conta sempre que assinou. Sem
+/// fonte, não se inventa permissão.
+@visibleForTesting
+String? nivel2DaDisputa(
+  Map<String, dynamic> dispute,
+  List<({String status, String author, int createdAt})> eventos, {
+  String? admin,
+}) =>
+    nivel2StatusAutoritativo(
+      eventos,
+      comprador: dispute['donoAutenticado'] == true
+          ? dispute['userPubkey'] as String?
+          : null,
+      admin: admin,
+    );
+
+/// v1010 (C47b): uma disputa ativa só é considerada previamente resolvida
+/// por resolução administrativa comprovada: evento de resolução do relay
+/// (nível 1, assinado pelo admin) ou decisão real do admin gravada em
+/// `admin_dispute_decisions`. Status local da ordem, status do Dispute local
+/// e a lista mista `resolved_dispute_order_ids` não contam.
+@visibleForTesting
+bool resolucaoAdministrativaComprovada({
+  Map<String, dynamic>? resolucaoRelay,
+  String? decisaoAdmin,
+}) =>
+    resolucaoRelay != null ||
+    decisaoAdmin == 'resolved_user' ||
+    decisaoAdmin == 'resolved_provider';
+
+/// v1010 (C47b): resultado da classificação de um aviso de disputa ativo.
+enum ClassificacaoDisputa { resolvidaAdmin, legado, aberta }
+
+/// v1010 (C47b): classifica um aviso de disputa ativo. Só resolução
+/// administrativa comprovada (relay ou decisão real do admin) fecha; senão
+/// legado (regra de data) ou aberta. Status local da ordem/Dispute e a lista
+/// mista de IDs não entram aqui.
+@visibleForTesting
+ClassificacaoDisputa classificarDisputaAtiva({
+  Map<String, dynamic>? resolucaoRelay,
+  String? decisaoAdmin,
+  required bool legado,
+}) {
+  if (resolucaoAdministrativaComprovada(
+      resolucaoRelay: resolucaoRelay, decisaoAdmin: decisaoAdmin)) {
+    return ClassificacaoDisputa.resolvidaAdmin;
+  }
+  if (legado) return ClassificacaoDisputa.legado;
+  return ClassificacaoDisputa.aberta;
+}
+
+/// v1004: disputas LOCAIS que entram na aba "Abertas" — só as que não estão
+/// em nenhuma lista do Nostr. Ordem que já está nas resolvidas tem registro
+
+@visibleForTesting
+List<Dispute> disputasLocaisAbertasVisiveis(
+  List<Dispute> locaisAbertas,
+  List<Map<String, dynamic>> nostrAbertas,
+  List<Map<String, dynamic>> nostrResolvidas,
+) =>
+    locaisAbertas
+        .where((d) =>
+            !nostrAbertas.any((n) => n['orderId'] == d.orderId) &&
+            !nostrResolvidas.any((r) => r['orderId'] == d.orderId))
+        .toList();
+
+/// v1010 (C47c): decisões REAIS do admin persistidas em
+/// `admin_dispute_decisions` (fonte separada, via getAdminDecisions).
+/// Só `resolved_user`/`resolved_provider` com orderId não vazio entram;
+/// marcas automáticas (`cancelled`, `resolved_unknown`) e IDs mistos ficam fora.
+@visibleForTesting
+Map<String, String> decisoesAdministrativasValidas(
+    List<Map<String, dynamic>> decisoes) {
+  final out = <String, String>{};
+  for (final d in decisoes) {
+    final id = d['orderId'] as String? ?? '';
+    final res = d['resolution'] as String? ?? '';
+    if (id.isEmpty) continue;
+    if (res != 'resolved_user' && res != 'resolved_provider') continue;
+    out[id] = res;
+  }
+  return out;
+}
+
+/// v1004: ordem -> resolução de tudo que já foi decidido (aba "Resolvidas"
+/// ou resolução persistida neste aparelho). Alimenta
+/// [DisputeService.fecharResolvidas].
+///
+/// v1010 (C47c): `decisoesAdmin` são as decisões REAIS do admin (mapa
+/// filtrado por [decisoesAdministrativasValidas]). Precedência: resolução
+/// específica do relay > decisão real do admin > marca local genérica.
+@visibleForTesting
+Map<String, String> disputasDecididas(
+  List<Map<String, dynamic>> resolvidasNostr,
+  Iterable<String> resolvidasLocais, {
+  Map<String, String> decisoesAdmin = const {},
+}) {
+  final decididas = <String, String>{};
+  for (final d in resolvidasNostr) {
+    final id = d['orderId'] as String? ?? '';
+    if (id.isEmpty) continue;
+    final res = d['resolution'];
+    final doRelay = res is Map ? res['resolution'] as String? : null;
+    // v1010 (C47c): resolução específica do relay prevalece; sem ela, a
+    // decisão real do admin (se houver) é o resultado exibido.
+    decididas[id] = doRelay ??
+        decisoesAdmin[id] ??
+        'resolved_unknown';
+  }
+  for (final entry in decisoesAdmin.entries) {
+    if (entry.key.isEmpty) continue;
+    if (entry.value != 'resolved_user' && entry.value != 'resolved_provider') {
+      continue;
+    }
+    decididas.putIfAbsent(entry.key, () => entry.value);
+  }
+  for (final id in resolvidasLocais) {
+    decididas.putIfAbsent(id, () => 'resolved_unknown');
+  }
+  return decididas;
+}
 
 /// Tela de administração MASTER - Taxas da Plataforma + Disputas
 /// ACESSO RESTRITO - Protegida por senha de administrador
@@ -78,9 +299,22 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
   Future<void> _loadFromCacheThenRefresh() async {
     // 1. Carrega do cache local (instantâneo)
     await _loadDisputesFromCache();
+    // v962: o cache ja esta na tela — tirar o spinner AGORA.
+    //
+    // Antes: `_isLoading` comecava `true` e so virava `false` no fim do
+    // `_loadData()` (13s medidos no aparelho em 02/12). O cache carregava em
+
+    // "carregando" sem saber que a lista ja estava pronta.
+    if (mounted && _hasCachedDisputes) {
+      setState(() => _isLoading = false);
+    }
     // 2. Atualiza do relay em background (sem bloquear a UI)
-    _loadData();
+    _loadData(silent: _hasCachedDisputes);
   }
+
+  /// v962: `true` quando o cache local trouxe alguma disputa.
+  bool get _hasCachedDisputes =>
+      _nostrDisputes.isNotEmpty || _resolvedNostrDisputes.isNotEmpty;
 
   Future<void> _loadDisputesFromCache() async {
     try {
@@ -102,6 +336,130 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
     }
   }
 
+  /// v975: republica SO decisoes REAIS do admin que nao chegaram ao relay.
+  ///
+  /// ## O que o v974 fazia de errado [DINHEIRO]
+  ///
+  /// Publicava tudo o que estava em `resolved_dispute_orderIds` e nao estava
+  /// no relay. Essa lista mistura tres coisas:
+  ///   1. a decisao real do admin;
+  ///   2. o backfill do v556 (status da ordem virou terminal);
+  ///   3. a marca automatica dos 30 dias do v974.
+  ///
+  /// O que nao era reconhecido virava `'cancelled'` ? uma decisao FABRICADA,
+  /// assinada pela chave do admin, decidindo dinheiro que ninguem decidiu.
+
+  ///
+  /// ## A regra agora
+  ///
+  /// - fonte unica: `admin_dispute_decisions` (gravado quando o admin decide);
+  /// - so `resolved_user` / `resolved_provider`;
+  /// - republica com os MESMOS dados do original (userPubkey, providerId,
+  ///   notas) ? sem `?? 'cancelled'`;
+  /// - so roda quando a busca no relay terminou com SUCESSO. Lista vazia por
+  ///   timeout faria o `difference` ser TUDO.
+  Future<void> _republishMissingResolutions({
+    required Set<String> relayResolvedIds,
+    required bool relayFetchOk,
+  }) async {
+    // v975: sem confirmacao de que a busca no relay funcionou, NAO republica.
+    // `fetchAllDisputeResolutions().timeout(10s, onTimeout: [])` devolve lista
+    // vazia em falha ? e o `difference` passaria a ser tudo.
+    if (!relayFetchOk) {
+      broLog('[v975] busca de resolucoes falhou ? NAO republica nada');
+      return;
+    }
+
+    final decisoes = await StorageService().getAdminDecisions();
+    if (decisoes.isEmpty) return;
+
+    // v975: selecao PURA e testavel (StorageService.selecionarParaRepublicar).
+    final faltando = StorageService.selecionarParaRepublicar(
+      decisoes: decisoes,
+      relayResolvedIds: relayResolvedIds,
+      relayFetchOk: relayFetchOk,
+    );
+    if (faltando.isEmpty) return;
+
+    final privateKey = context.read<OrderProvider>().nostrPrivateKey;
+    if (privateKey == null || privateKey.isEmpty) return;
+
+    broLog('[v975] ${faltando.length} decisao(oes) do admin sem evento no '
+        'relay ? republicando');
+
+    final nostr = NostrOrderService();
+    var ok = 0;
+    for (final d in faltando) {
+      final orderId = d['orderId'] as String? ?? '';
+      final resolution = d['resolution'] as String? ?? '';
+      // v975: so decisao de verdade. Nunca inventar 'cancelled'.
+      if (orderId.isEmpty ||
+          (resolution != 'resolved_user' &&
+              resolution != 'resolved_provider')) {
+        continue;
+      }
+      try {
+        final publicado = await nostr
+            .publishDisputeResolution(
+              privateKey: privateKey,
+              orderId: orderId,
+              resolution: resolution,
+              notes: d['notes'] as String? ??
+                  'v975: republicacao de decisao do admin',
+              userPubkey: d['userPubkey'] as String?,
+              providerId: d['providerId'] as String?,
+              semCulpado: d['semCulpado'] == true,
+            )
+            .timeout(const Duration(seconds: 20), onTimeout: () => false);
+        if (publicado) {
+          ok++;
+          broLog('[v975] decisao de '
+              '${orderId.length >= 8 ? orderId.substring(0, 8) : orderId} '
+              '($resolution) republicada');
+        }
+      } catch (e) {
+        broLog('[v975] falha ao republicar $orderId: $e');
+      }
+    }
+    if (ok > 0 && mounted) {
+      broLog('[v975] $ok decisao(oes) republicada(s) ? recarregando');
+      unawaited(_loadData(silent: true));
+    }
+  }
+
+  /// v959: busca os valores em R$ que faltam, em segundo plano.
+  ///
+  /// Maximo de 3 buscas simultaneas para nao saturar os relays. Cada uma
+  /// tem timeout de 8s. Quando termina, atualiza a lista na tela.
+  Future<void> _enrichAmountsInBackground(
+    List<Map<String, dynamic>> disputas,
+  ) async {
+    const concorrencia = 3;
+    var atualizados = 0;
+
+    for (var i = 0; i < disputas.length; i += concorrencia) {
+      final lote = disputas.skip(i).take(concorrencia).toList();
+      await Future.wait(lote.map((d) async {
+        final oid = d['orderId'] as String? ?? '';
+        if (oid.isEmpty) return;
+        try {
+          final order = await NostrOrderService()
+              .fetchOrderFromNostr(oid)
+              .timeout(const Duration(seconds: 8), onTimeout: () => null);
+          if (order != null && order['amount'] != null) {
+            d['amount_brl'] = order['amount'];
+            atualizados++;
+          }
+        } catch (_) {}
+      }));
+    }
+
+    if (!mounted || atualizados == 0) return;
+    broLog('[v959] valores recuperados em background: $atualizados');
+    setState(() {});
+    _saveDisputesToCache();
+  }
+
   Future<void> _saveDisputesToCache() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -115,8 +473,12 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
     }
   }
 
-  Future<void> _loadData() async {
-    setState(() => _isLoading = true);
+  /// v959: `silent` recarrega sem trocar a tela pelo spinner.
+  ///
+  /// Usado depois de resolver uma disputa: a lista ja esta na tela e o
+  /// resultado ja foi avisado, entao nao faz sentido voltar ao "carregando".
+  Future<void> _loadData({bool silent = false}) async {
+    if (!silent) setState(() => _isLoading = true);
     
     try {
       final totals = await PlatformFeeService.getHistoricalTotals();
@@ -132,8 +494,8 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         final swept = await _disputeService.sweepStaleOpenDisputes();
         if (swept > 0) broLog('🧹 Admin: $swept disputa(s) fantasma varrida(s)');
       } catch (_) {}
-      final openDisputes = _disputeService.getOpenDisputes();
-      final allDisputes = _disputeService.getAllDisputes();
+      var openDisputes = _disputeService.getOpenDisputes();
+      var allDisputes = _disputeService.getAllDisputes();
       
       // Carregar disputas do Nostr (de qualquer dispositivo)
       List<Map<String, dynamic>> nostrDisputes = [];
@@ -261,10 +623,25 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         
         // 1. Buscar TODAS as resoluções diretamente do Nostr
         List<Map<String, dynamic>> allResolutions = [];
+        // v975: distinguir "busca OK e vazia" de "busca falhou". Sem isso a
+        // republicacao trataria falha como "nada esta no relay" e publicaria
+        // TODAS as decisoes de uma vez.
+        // v980: `timeout(onTimeout: () => [])` NAO lanca ? devolve lista
+        // vazia. Sem distinguir, `relayFetchOk` ficava `true` com lista vazia
+        // e a republicacao publicava TODAS as decisoes (laco).
+        var relayFetchOk = false;
         try {
-          allResolutions = await nostrOrderService.fetchAllDisputeResolutions()
-              .timeout(const Duration(seconds: 10), onTimeout: () => <Map<String, dynamic>>[]);
-        } catch (_) {}
+          allResolutions = await nostrOrderService
+              .fetchAllDisputeResolutions()
+              .timeout(const Duration(seconds: 10),
+                  onTimeout: () => throw TimeoutException(
+                      'fetchAllDisputeResolutions estourou 10s'));
+          // Lista vazia com relays configurados = todos falharam.
+          relayFetchOk = allResolutions.isNotEmpty ||
+              nostrOrderService.lastResolutionFetchHadRelays;
+        } catch (_) {
+          relayFetchOk = false;
+        }
         
         // 2. Indexar resoluções por orderId
         final resolutionsByOrderId = <String, Map<String, dynamic>>{};
@@ -275,8 +652,36 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
           }
         }
         
+        // v975: desfazer as marcas de cancelamento que o v974 fabricou.
+        // Roda antes de carregar a lista local.
+        try {
+          // v980: so remove a marca fabricada (disputa que continuou
+          // `disputed`). Ordem `cancelled` pode ter backfill legitimo.
+          final canceladas = context
+              .read<OrderProvider>()
+              .orders
+              .where((o) => o.status == 'cancelled')
+              .map((o) => o.id)
+              .toSet();
+          await StorageService()
+              .undoFabricatedCancellations(ordensCanceladas: canceladas);
+        } catch (_) {}
+
         // 2.5 Carregar resoluções locais (independente do relay)
         final locallyResolvedIds = await StorageService().getResolvedDisputeOrderIds();
+
+        // v974 [CRITICO]: REPUBLICAR resolucoes locais que NAO estao no relay.
+        //
+
+        // na epoca: nenhum relay tem o evento. Resultado: a disputa ficou
+        // 60 dias aparecendo como ABERTA, e o provedor nunca recebeu a
+        // decisao. O registro local existe ? so falta publicar.
+        //
+        // Roda em background para nao atrasar a tela.
+        unawaited(_republishMissingResolutions(
+          relayResolvedIds: resolutionsByOrderId.keys.toSet(),
+          relayFetchOk: relayFetchOk,
+        ));
         
         // 2.6 NOVO: Persistir resoluções encontradas no relay localmente
         // Garante que, mesmo que o relay perca o evento futuramente, temos o registro.
@@ -291,58 +696,159 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         }
         
         // 3. Classificar disputas do fetch em abertas/resolvidas
-        // Carregar ordens locais para verificar status atual
-        final orderProvider = context.read<OrderProvider>();
-        final allOrders = orderProvider.orders;
-        
+        // v1010 (C47b): aviso ativo só é considerado previamente resolvido por
+        // resolução administrativa comprovada — evento de resolução do relay
+        // (nível 1, assinado pelo admin) ou decisão real do admin gravada em
+        // `admin_dispute_decisions`. Status local da ordem, status do Dispute
+        // local e a lista mista `resolved_dispute_order_ids` NÃO fabricam
+        // decisão: esses avisos seguem para a verificação de partes e para os
+        // níveis 1/2 estritos.
+        var decisoesAdmin = <String, String>{};
+        try {
+          decisoesAdmin = decisoesAdministrativasValidas(
+              await StorageService().getAdminDecisions());
+        } catch (_) {}
+
+        // v1010 (D2): partes autenticadas dos avisos que ainda podem estar
+        // abertos. O conteúdo do aviso é livre (userPubkey, provider_id,
+        // createdAt); o dono da ordem (30078 assinado) e o provedor canônico
+        // (watchtower) são a fonte. Aviso de quem não é parte é ignorado;
+        // partes conhecidas substituem as do conteúdo.
+        final candidatosAbertos = nostrDisputes.where((d) {
+          final oid = d['orderId'] as String? ?? '';
+          if (oid.isEmpty) return false;
+          if (resolucaoAdministrativaComprovada(
+              resolucaoRelay: resolutionsByOrderId[oid],
+              decisaoAdmin: decisoesAdmin[oid])) {
+            return false;
+          }
+          return true;
+        }).toList();
+        if (candidatosAbertos.isNotEmpty) {
+          final autenticadas = <Map<String, dynamic>>[];
+          const loteAutenticacao = 4;
+          for (var i = 0; i < candidatosAbertos.length; i += loteAutenticacao) {
+            final lote =
+                candidatosAbertos.skip(i).take(loteAutenticacao).toList();
+            final resultados = await Future.wait(lote.map((d) async {
+              final oid = d['orderId'] as String? ?? '';
+              String? dono;
+              String? ordemCriadaEm;
+              try {
+                final ordem = await nostrOrderService
+                    .fetchOrderFromNostr(oid)
+                    .timeout(const Duration(seconds: 6),
+                        onTimeout: () => null);
+                final pk = ordem?['userPubkey'] as String?;
+                if (pk != null && pk.isNotEmpty) dono = pk;
+                final ts = ordem?['created_at'];
+                if (ts is int && ts > 0) {
+                  ordemCriadaEm = DateTime.fromMillisecondsSinceEpoch(
+                          ts * 1000,
+                          isUtc: true)
+                      .toIso8601String();
+                }
+              } catch (_) {}
+              String? provedor;
+              try {
+                final canon = await ApiService()
+                    .get('/canonical/${Uri.encodeComponent(oid)}')
+                    .timeout(const Duration(seconds: 6),
+                        onTimeout: () => null);
+                if (canon?['known'] == true) {
+                  final c = canon?['canonical'] as String?;
+                  if (c != null && c.isNotEmpty) provedor = c;
+                }
+              } catch (_) {}
+              return disputaAutenticada(
+                d,
+                donoDaOrdem: dono,
+                provedorCanonico: provedor,
+                ordemCriadaEm: ordemCriadaEm,
+              );
+            }));
+            for (final r in resultados) {
+              if (r != null) autenticadas.add(r);
+            }
+          }
+          final idsAutenticados = autenticadas.map((d) => d['orderId']).toSet();
+          final ignorados = candidatosAbertos
+              .where((d) => !idsAutenticados.contains(d['orderId']))
+              .length;
+          if (ignorados > 0) {
+            broLog('🛡️ v1010: $ignorados aviso(s) de disputa ignorado(s) — autor não é parte da ordem');
+          }
+          nostrDisputes = [
+            ...nostrDisputes.where((d) => !candidatosAbertos.contains(d)),
+            ...autenticadas,
+          ];
+        }
+
         for (final dispute in nostrDisputes) {
           final dOrderId = dispute['orderId'] as String? ?? '';
           final resolution = resolutionsByOrderId[dOrderId];
-          final isLocallyResolved = locallyResolvedIds.contains(dOrderId);
-          
-          // CORREÇÃO: Se a ordem já está completed/cancelled/liquidated,
-          // a disputa foi resolvida (independente de haver evento de resolução)
-          final matchingOrder = allOrders.where((o) => o.id == dOrderId).firstOrNull;
-          final isOrderResolved = matchingOrder != null && 
-              const ['completed', 'cancelled', 'liquidated'].contains(matchingOrder.status);
+          final decisaoAdmin = decisoesAdmin[dOrderId];
+          final classificacao = classificarDisputaAtiva(
+            resolucaoRelay: resolution,
+            decisaoAdmin: decisaoAdmin,
+            legado: disputaJaEncerrada(dispute['createdAt']?.toString(),
+                ordemCriadaEm: dispute['ordemCriadaEm']?.toString()),
+          );
+          // v974: diagnostico — sem isso nao da para saber POR QUE uma
+          // disputa com resolucao nos relays continua aparecendo aberta.
+          broLog('[v974] classificando ${dOrderId.length >= 8 ? dOrderId.substring(0, 8) : dOrderId}: '
+              'resolucao=${resolution != null} admin=${decisaoAdmin != null} '
+              'chaves=${resolutionsByOrderId.length}');
 
-          // v556 FIX (A3 + A7): também considerar status do Dispute LOCAL.
-          // Disputas antigas (pré-persistência) podem ter `Dispute.status` =
-          // resolved_user/resolved_provider/cancelled mas nunca foram marcadas
-          // via markDisputeResolved(). Isso fazia a disputa aparecer aberta no
-          // admin mesmo após resolução. Aqui consultamos o registro local e,
-          // se resolvido, fazemos backfill da persistência.
-          Dispute? localMatch;
-          for (final d in allDisputes) {
-            if (d.orderId == dOrderId) { localMatch = d; break; }
-          }
-          final isLocalResolved = localMatch != null &&
-              (localMatch.status.startsWith('resolved') ||
-               localMatch.status == 'cancelled' ||
-               localMatch.status == 'completed');
-
-          if (resolution != null || isLocallyResolved || isOrderResolved || isLocalResolved) {
-            // Backfill: garantir persistência de resolução para evitar reaparecer
-            if (!isLocallyResolved) {
+          if (classificacao == ClassificacaoDisputa.resolvidaAdmin) {
+            // Resolução administrativa comprovada (relay ou decisão real
+            // local). Persistir a marca local é só backfill do registro.
+            if (!locallyResolvedIds.contains(dOrderId)) {
               final resTag = resolution != null
                   ? (resolution['resolution'] as String? ?? 'resolved_unknown')
-                  : (isLocalResolved ? localMatch!.status : (matchingOrder?.status ?? 'resolved_unknown'));
+                  : decisaoAdmin!;
               try {
                 await storage.markDisputeResolved(dOrderId, resTag);
                 locallyResolvedIds.add(dOrderId);
                 broLog('💾 Backfill markDisputeResolved: ${dOrderId.substring(0, 8)} ($resTag)');
               } catch (_) {}
             }
-            dispute['resolution'] = resolution;
+            // v1010 (C47c): sem resolução no relay, exibir o resultado real
+            // da decisão local (antes ficava null → resolved_unknown).
+            dispute['resolution'] = resolution ??
+                (decisaoAdmin != null
+                    ? {'resolution': decisaoAdmin, 'source': 'admin_decision_local'}
+                    : null);
+            dispute['resolved'] = true;
+            resolvedNostr.add(dispute);
+            resolvedOrderIds.add(dOrderId);
+          } else if (classificacao == ClassificacaoDisputa.legado) {
+            dispute['resolution'] = {'resolution': 'resolved_legacy', 'legado': true};
             dispute['resolved'] = true;
             resolvedNostr.add(dispute);
             resolvedOrderIds.add(dOrderId);
           } else {
+            // v975: disputa SEM decisao continua ABERTA.
+            //
+            // O v974 marcava como 'cancelled' qualquer disputa aberta ha mais
+            // de 30 dias. Isso INVENTAVA uma decisao: a republicacao publicava
+            // essa marca assinada pela chave do admin, e o dinheiro era
+
+            // — ninguem decidiu, e o dinheiro dela nunca foi resolvido.
+            //
+            // Agora so mostramos ha quantos dias esta aberta. A decisao e
+            // humana.
+            final criadaEm = DateTime.tryParse(
+                dispute['createdAt']?.toString() ?? '');
+            final diasAberta = criadaEm != null
+                ? DateTime.now().difference(criadaEm).inDays
+                : 0;
+            dispute['diasAberta'] = diasAberta;
             dispute['resolved'] = false;
             openNostr.add(dispute);
           }
         }
-        
+
         // 3.5 v616 FIX: fallback de resolução POR ORDEM para candidatas que
         // sobraram como "abertas". O fetch em massa (fetchAllDisputeResolutions)
         // usa limit alto mas SEM filtro #r, então resoluções antigas podem não
@@ -364,20 +870,31 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
                     .fetchDisputeResolution(oid)
                     .timeout(const Duration(seconds: 8), onTimeout: () => null);
                 if (res != null) return res;
-                // Nível 2: status terminal da ordem (completed/cancelled/liquidated).
-                // Cobre disputas cuja ordem foi concluída/cancelada normalmente,
-                // sem que houvesse um evento dedicado de resolução de disputa.
-                final st = await nostrOrderService
-                    .fetchLatestOrderStatus(oid)
-                    .timeout(const Duration(seconds: 8), onTimeout: () => null);
-                if (st != null &&
-                    const ['completed', 'cancelled', 'liquidated'].contains(st)) {
+                // Nível 2 (v1010 C47b, ROADMAP L86): só `completed` do
+                // COMPRADOR autenticado da ordem ou decisão terminal válida do
+                // ADMIN (completed/cancelled assinado pelo admin). `liquidated`
+                // (liquidação ordinária de 36h), `cancelled` do comprador,
+                // `completed` do provedor, status não-terminal, empate ou autor
+                // desconhecido NÃO fecham: a disputa segue aberta.
+                final partes = <String>{
+                  d['userPubkey'] as String? ?? '',
+                  d['provider_id'] as String? ?? '',
+                  d['openerPubkey'] as String? ?? '',
+                  AppConfig.adminPubkey,
+                }..removeWhere((p) => p.isEmpty);
+                final eventos = await nostrOrderService
+                    .fetchOrderStatusEventsWithAuthor(oid, partes: partes)
+                    .timeout(const Duration(seconds: 8), onTimeout: () => const []);
+                final st = nivel2DaDisputa(
+                  d,
+                  eventos,
+                  admin: AppConfig.adminPubkey,
+                );
+                if (st != null) {
                   return <String, dynamic>{
                     'resolution': st == 'cancelled'
                         ? 'resolved_user'
-                        : (st == 'completed'
-                            ? 'resolved_provider'
-                            : 'resolved_unknown'),
+                        : 'resolved_provider',
                     'orderStatus': st,
                     'source': 'order_status',
                   };
@@ -436,6 +953,28 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         resolvedNostr.sort((a, b) => (b['createdAt'] ?? '').compareTo(a['createdAt'] ?? ''));
         
         nostrDisputes = openNostr;
+
+        // v1004: registro LOCAL de disputa que já está na aba "Resolvidas"
+        // (ou com resolução persistida aqui) fecha. Antes ele reaparecia
+        // sozinho como "Aberta" depois da resolução pela tela de detalhe
+
+        try {
+          // v1010 (C47c): resolução administrativa comprovada = resoluções do
+          // relay (resolvedNostr) + decisões REAIS do admin persistidas
+          // (decisoesAdmin, filtradas). Cobre disputa local aberta sem aviso
+          // de relay na carga; a lista mista de IDs locais não entra.
+          final decididas = disputasDecididas(
+            resolvedNostr,
+            const [],
+            decisoesAdmin: decisoesAdmin,
+          );
+          if (await _disputeService.fecharResolvidas(decididas) > 0) {
+            openDisputes = _disputeService.getOpenDisputes();
+            allDisputes = _disputeService.getAllDisputes();
+          }
+        } catch (e) {
+          broLog('⚠️ v1004: falha ao fechar disputas locais decididas: $e');
+        }
         
         broLog('📋 Admin: ${openNostr.length} abertas, ${resolvedNostr.length} resolvidas (Nostr), ${allDisputes.length} locais');
       
@@ -479,23 +1018,20 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
           }
         }
 
-        // v665: enriquecer disputas SEM valor — o evento bro_dispute nem sempre
-        // carrega amount_brl (ex.: disputa aberta pelo provedor). Buscar o
-        // valor no evento da ORDEM (kind 30078) para o card mostrar o R$.
+        // v959 [PERF]: enriquecer disputas SEM valor em PARALELO e em
+        // segundo plano.
+        //
+        // Antes: `for` sequencial com timeout de 10s POR disputa. Com 10
+        // disputas sem valor, ate 100s de "carregando" antes de mostrar a
+
+        //
+        // Agora: a lista aparece IMEDIATAMENTE com o que ja temos, e os
+        // valores sao buscados em segundo plano (max 3 por vez).
         final allNostr = [...openNostr, ...resolvedNostr];
-        for (final d in allNostr) {
-          if (d['amount_brl'] != null) continue;
-          final oid = d['orderId'] as String? ?? '';
-          if (oid.isEmpty) continue;
-          try {
-            final order = await NostrOrderService().fetchOrderFromNostr(oid)
-                .timeout(const Duration(seconds: 10), onTimeout: () => null);
-            if (order != null && order['amount'] != null) {
-              d['amount_brl'] = order['amount'];
-              broLog('💰 Disputa ${oid.substring(0, 8)}: valor R\$ ${order['amount']} recuperado da ordem');
-            }
-          } catch (_) {}
-        }
+        final semValor = allNostr
+            .where((d) => d['amount_brl'] == null)
+            .where((d) => (d['orderId'] as String? ?? '').isNotEmpty)
+            .toList();
 
         if (!mounted) return;
         setState(() {
@@ -509,6 +1045,12 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         });
         // v651: salvar no cache local para a próxima abertura ser instantânea
         _saveDisputesToCache();
+
+        // v959: buscar os valores que faltam em SEGUNDO PLANO (max 3
+        // por vez). A lista ja esta na tela; quando chegarem, atualiza.
+        if (semValor.isNotEmpty) {
+          unawaited(_enrichAmountsInBackground(semValor));
+        }
       } catch (e) {
         broLog('⚠️ Erro ao buscar disputas do Nostr: $e');
         if (mounted) {
@@ -525,7 +1067,9 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
       // v856: guarda de mounted — _loadData é chamado do initState e de
       // callbacks assíncronos longos (relays com timeout de 10s). Sem isso,
       // sair da tela durante o load disparava "setState after dispose".
-      if (mounted) setState(() => _isLoading = false);
+      // v959: no modo `silent` o spinner nunca foi ligado, e desligar aqui
+      // apagaria o spinner de um load normal que esteja rodando junto.
+      if (mounted && !silent) setState(() => _isLoading = false);
     }
   }
 
@@ -1664,9 +2208,13 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
 
   // ========== SEÇÃO DE DISPUTAS ==========
 
+  /// v1004: ver [disputasLocaisAbertasVisiveis].
+  List<Dispute> get _locaisAbertasVisiveis => disputasLocaisAbertasVisiveis(
+      _openDisputes, _nostrDisputes, _resolvedNostrDisputes);
+
   Widget _buildDisputesSection() {
     // Contar sem duplicatas (local que já aparece via Nostr não conta duas vezes)
-    final localOnlyCount = _openDisputes.where((d) => !_nostrDisputes.any((n) => n['orderId'] == d.orderId)).length;
+    final localOnlyCount = _locaisAbertasVisiveis.length;
     final openCount = localOnlyCount + _nostrDisputes.length;
     final resolvedLocalOnly = _allDisputes.where((d) =>
         (d.status.startsWith('resolved') || d.status == 'cancelled') &&
@@ -1798,7 +2346,7 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
             )
           else if (!_showResolved) ...[
             // === ABA ABERTAS ===
-            if (_nostrDisputes.isEmpty && _openDisputes.isEmpty)
+            if (_nostrDisputes.isEmpty && _locaisAbertasVisiveis.isEmpty)
               const Center(
                 child: Padding(
                   padding: EdgeInsets.all(20),
@@ -1815,12 +2363,9 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
               if (_nostrDisputes.isNotEmpty) ...[
                 ..._nostrDisputes.map((d) => _buildNostrDisputeCard(d)),
               ],
-              // Mostrar disputas locais que NÃO já apareceram via Nostr (evitar duplicata)
-              if (_openDisputes.isNotEmpty) ...[
-                ..._openDisputes
-                  .where((d) => !_nostrDisputes.any((n) => n['orderId'] == d.orderId))
+              // Disputas locais que não aparecem em nenhuma lista do Nostr
+              ..._locaisAbertasVisiveis
                   .map((d) => _buildDisputeCard(d, isOpen: true)),
-              ],
             ],
           ] else ...[
             // === ABA RESOLVIDAS (HISTÓRICO) ===
@@ -1869,11 +2414,6 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         statusLabel = 'Aberta';
         statusIcon = Icons.error;
         break;
-      case 'in_review':
-        statusColor = Colors.orange;
-        statusLabel = 'Em Análise';
-        statusIcon = Icons.hourglass_bottom;
-        break;
       case 'resolved_user':
         statusColor = Colors.green;
         statusLabel = 'Resolvida (Usuário)';
@@ -1895,7 +2435,7 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         statusIcon = Icons.help;
     }
     
-    return Container(
+    final card = Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -2027,81 +2567,74 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
             ),
           ],
           
-          // Botões de ação (apenas para disputas abertas)
+          // v1004: os botões "Analisar", "Usuário", "Provedor" e "Cancelar"
+          // saíram. Eles decidiam só no aparelho, SEM publicar a resolução
+          // assinada — a outra parte nunca ficava sabendo. Toda resolução
+          // passa pela tela de detalhe, a mesma das disputas do Nostr.
           if (isOpen) ...[
-            const SizedBox(height: 12),
-            Row(
+            const SizedBox(height: 10),
+            const Row(
               children: [
-                // Marcar em análise
-                if (dispute.status == 'open')
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: OutlinedButton.icon(
-                        onPressed: () => _updateDisputeStatus(dispute, 'in_review'),
-                        icon: const Icon(Icons.hourglass_bottom, size: 16),
-                        label: const Text('Analisar', style: TextStyle(fontSize: 12)),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.orange,
-                          side: const BorderSide(color: Colors.orange),
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                        ),
-                      ),
-                    ),
-                  ),
-                
-                // Resolver a favor do usuário
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: ElevatedButton.icon(
-                      onPressed: () => _showResolveDialog(dispute, 'resolved_user'),
-                      icon: const Icon(Icons.person, size: 16, color: Colors.white),
-                      label: const FittedBox(
-                        child: Text('Usuário', style: TextStyle(fontSize: 12, color: Colors.white)),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.blue.shade700,
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                      ),
-                    ),
-                  ),
-                ),
-                
-                // Resolver a favor do provedor
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 4),
-                    child: ElevatedButton.icon(
-                      onPressed: () => _showResolveDialog(dispute, 'resolved_provider'),
-                      icon: const Icon(Icons.storefront, size: 16, color: Colors.white),
-                      label: const FittedBox(
-                        child: Text('Provedor', style: TextStyle(fontSize: 12, color: Colors.white)),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.green.shade700,
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                      ),
-                    ),
-                  ),
-                ),
+                Icon(Icons.touch_app, color: Colors.white38, size: 14),
+                SizedBox(width: 4),
+                Text('Toque para abrir e resolver',
+                    style: TextStyle(color: Colors.white38, fontSize: 11)),
               ],
-            ),
-            const SizedBox(height: 4),
-            // Cancelar disputa
-            SizedBox(
-              width: double.infinity,
-              child: TextButton.icon(
-                onPressed: () => _showCancelDisputeDialog(dispute),
-                icon: const Icon(Icons.cancel, size: 16),
-                label: const Text('Cancelar Disputa', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(foregroundColor: Colors.white38),
-              ),
             ),
           ],
         ],
       ),
     );
+    if (!isOpen) return card;
+    return GestureDetector(
+      onTap: () => _abrirDisputaLocal(dispute),
+      child: card,
+    );
+  }
+
+  /// v1004: abre a disputa LOCAL na mesma tela de detalhe das disputas do
+  /// Nostr (antes o card não abria). O registro local não guarda as chaves
+  /// das partes; vêm da ordem local, e a tela busca no relay o que faltar.
+  void _abrirDisputaLocal(Dispute dispute) {
+    Order? ordem;
+    try {
+      ordem = context
+          .read<OrderProvider>()
+          .orders
+          .where((o) => o.id == dispute.orderId)
+          .firstOrNull;
+    } catch (_) {}
+    _abrirDetalheDisputa({
+      'orderId': dispute.orderId,
+      'reason': dispute.reason,
+      'description': dispute.description,
+      'openedBy': dispute.openedBy,
+      // O registro local nasce quando ESTE aparelho abre a disputa.
+      'openerPubkey': context.read<OrderProvider>().currentUserPubkey ?? '',
+      'userPubkey': ordem?.userPubkey ?? '',
+      'provider_id': ordem?.providerId ?? '',
+      'amount_brl': ordem?.amount,
+      'payment_type': ordem?.billType,
+      'createdAt': dispute.createdAt.toIso8601String(),
+      'existsLocally': true,
+      'source': 'local',
+    });
+  }
+
+  /// v1004: abre o detalhe e, se a disputa ABERTA foi resolvida lá dentro,
+  /// recarrega a lista para ela sair das abertas na hora.
+  Future<void> _abrirDetalheDisputa(Map<String, dynamic> dispute) async {
+    final orderId = dispute['orderId'] as String? ?? '';
+    final estavaAberta = _nostrDisputes.any((d) => d['orderId'] == orderId) ||
+        _openDisputes.any((d) => d.orderId == orderId);
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => DisputeDetailScreen(dispute: dispute)),
+    );
+    if (!mounted || orderId.isEmpty || !estavaAberta) return;
+    if (await StorageService().isDisputeResolved(orderId) && mounted) {
+      unawaited(_loadData(silent: true));
+    }
   }
 
   String _formatDisputeDate(DateTime dt) {
@@ -2132,12 +2665,7 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
     }
     
     return GestureDetector(
-      onTap: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(builder: (context) => DisputeDetailScreen(dispute: dispute)),
-        );
-      },
+      onTap: () => _abrirDetalheDisputa(dispute),
       // v579: long-press to archive stale disputes (e.g. legacy disputes whose
       // resolution event was never published or was lost from the relay).
       // Marks resolved locally so it disappears from the "open" tab.
@@ -2311,7 +2839,11 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
     final resolvedAtStr = resolution?['resolvedAt'] as String? ?? '';
     
     final isUser = resolutionType == 'resolved_user';
-    final resolutionLabel = isUser ? 'Favor do Usuário' : 'Favor do Provedor';
+    final resolutionLabel = resolution?['legado'] == true
+        ? 'Resolvida antes de dez/2026'
+        : resolution?['semCulpado'] == true
+        ? 'Sem culpado'
+        : (isUser ? 'Favor do Usuário' : 'Favor do Provedor');
     
     String dateStr = '';
     try {
@@ -2482,10 +3014,12 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
     final isUser = resolveFor == 'resolved_user';
     final orderId = dispute['orderId'] as String? ?? '';
     final reason = dispute['reason'] as String? ?? '';
+    bool semCulpado = false;
     
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
         backgroundColor: const Color(0xFF1A1A2E),
         title: Row(
           children: [
@@ -2529,6 +3063,19 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
                   fontSize: 12,
                 ),
               ),
+              if (isUser) ...[
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  value: semCulpado,
+                  onChanged: (v) => setDialogState(() => semCulpado = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  activeColor: Colors.blue,
+                  title: const Text('Sem culpado', style: TextStyle(color: Colors.white, fontSize: 14)),
+                  subtitle: const Text('Cancela sem marcar o provedor como perdedor',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                ),
+              ],
               const SizedBox(height: 16),
               TextField(
                 controller: notesController,
@@ -2559,7 +3106,8 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
                 return;
               }
               Navigator.pop(context);
-              _resolveNostrDispute(dispute, resolveFor, notesController.text.trim());
+              _resolveNostrDispute(dispute, resolveFor, notesController.text.trim(),
+                  semCulpado: isUser && semCulpado);
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: isUser ? Colors.blue : Colors.green,
@@ -2567,6 +3115,7 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
             child: const Text('Confirmar Resolução', style: TextStyle(color: Colors.white)),
           ),
         ],
+      ),
       ),
     );
   }
@@ -2577,7 +3126,8 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
   /// 3. Persiste resolução localmente (para não depender do relay)
   /// 4. Atualiza disputa local se existir
   /// 5. Recarrega dados
-  Future<void> _resolveNostrDispute(Map<String, dynamic> dispute, String resolution, String notes) async {
+  Future<void> _resolveNostrDispute(Map<String, dynamic> dispute, String resolution, String notes,
+      {bool semCulpado = false}) async {
     try {
       final orderId = dispute['orderId'] as String? ?? '';
       final userPubkey = dispute['userPubkey'] as String? ?? '';
@@ -2640,6 +3190,7 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         notes: notes,
         userPubkey: userPubkey,
         providerId: providerId,
+        semCulpado: semCulpado,
       );
       
       // 2. Atualizar status da ordem localmente E publicar no Nostr
@@ -2663,6 +3214,18 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
       
       // 3. NOVO: Persistir resolução localmente (independente do relay)
       await StorageService().markDisputeResolved(orderId, resolution);
+
+      // v975: gravar a DECISAO REAL, com os dados completos. E a unica fonte
+      // que a republicacao pode usar ? `resolved_dispute_orderIds` mistura
+      // decisao real, backfill e marca automatica.
+      await StorageService().saveAdminDecision(
+        orderId: orderId,
+        resolution: resolution,
+        userPubkey: userPubkey,
+        providerId: providerId,
+        notes: notes,
+        semCulpado: semCulpado,
+      );
       
       // 4. NOVO: Atualizar disputa local se existir
       final existsLocally = dispute['existsLocally'] as bool? ?? false;
@@ -2679,20 +3242,33 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         }
       }
       
-      // 3. Recarregar dados
-      await _loadData();
-      
+      // v959 [PERF]: avisar o resultado ANTES de recarregar.
+      //
+      // Antes: `await _loadData()` (que pode levar 100s com o laco de
+
+      // ficou sem saber que tinha resolvido.
+      //
+      // Agora: snackbar imediato + card removido localmente + reload em
+      // segundo plano (sem spinner).
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(published 
-              ? '⚖️ Disputa ${orderId.substring(0, 8)} resolvida e publicada no Nostr!'
-              : '⚠️ Disputa resolvida localmente mas falhou ao publicar no Nostr'),
+            content: Text(published
+                ? 'Disputa ${orderId.substring(0, 8)} resolvida e publicada no Nostr!'
+                : 'Disputa resolvida localmente mas falhou ao publicar no Nostr'),
             backgroundColor: published ? Colors.green : Colors.orange,
             duration: const Duration(seconds: 4),
           ),
         );
+        setState(() {
+          _nostrDisputes.removeWhere(
+              (d) => (d['orderId'] as String? ?? '') == orderId);
+          _openDisputes.removeWhere((d) => d.orderId == orderId);
+        });
       }
+
+      // Recarregar em SEGUNDO PLANO, sem trocar a tela pelo spinner.
+      unawaited(_loadData(silent: true));
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2700,149 +3276,6 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         );
       }
     }
-  }
-
-  Future<void> _updateDisputeStatus(Dispute dispute, String newStatus, {String? resolution, String? notes}) async {
-    try {
-      await _disputeService.updateDisputeStatus(
-        dispute.id, 
-        newStatus,
-        resolution: resolution,
-        mediatorNotes: notes,
-      );
-      
-      // Se resolver, atualizar status da ordem via Nostr e persistir localmente
-      if (newStatus.startsWith('resolved') || newStatus == 'cancelled') {
-        // Persistir resolução localmente
-        await StorageService().markDisputeResolved(dispute.orderId, newStatus);
-        
-        if (newStatus.startsWith('resolved')) {
-          try {
-            final orderProvider = context.read<OrderProvider>();
-            final orderStatus = newStatus == 'resolved_user' ? 'cancelled' : 'completed';
-            await orderProvider.updateOrderStatus(
-              orderId: dispute.orderId,
-              status: orderStatus,
-            );
-          } catch (e) {
-            broLog('⚠️ Erro ao atualizar status da ordem: $e');
-          }
-        }
-      }
-      
-      // Recarregar dados
-      await _loadData();
-      
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('⚖️ Disputa ${dispute.id.substring(0, 8)} atualizada: $newStatus'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erro: $e'), backgroundColor: Colors.red),
-        );
-      }
-    }
-  }
-
-  void _showResolveDialog(Dispute dispute, String resolveFor) {
-    final notesController = TextEditingController();
-    final isUser = resolveFor == 'resolved_user';
-    
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1A1A2E),
-        title: Row(
-          children: [
-            Icon(
-              isUser ? Icons.person : Icons.storefront,
-              color: isUser ? Colors.blue : Colors.green,
-              size: 28,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'Resolver a favor do ${isUser ? 'Usuário' : 'Provedor'}',
-                style: const TextStyle(color: Colors.white, fontSize: 16),
-              ),
-            ),
-          ],
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Ordem: ${dispute.orderId.length > 20 ? '${dispute.orderId.substring(0, 20)}...' : dispute.orderId}',
-                style: const TextStyle(color: Colors.white54, fontSize: 12),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Motivo: ${dispute.reason}',
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                isUser
-                  ? '⚠️ Ao resolver a favor do USUÁRIO:\n• O provedor pode perder garantia colateral\n• Fundos serão liberados ao usuário'
-                  : '⚠️ Ao resolver a favor do PROVEDOR:\n• A reclamação do usuário será negada\n• Fundos permanecem com o provedor',
-                style: TextStyle(
-                  color: isUser ? Colors.blue.shade200 : Colors.green.shade200,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: notesController,
-                maxLines: 3,
-                style: const TextStyle(color: Colors.white),
-                decoration: InputDecoration(
-                  hintText: 'Notas do mediador (opcional)...',
-                  hintStyle: const TextStyle(color: Colors.white38),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-                  filled: true,
-                  fillColor: Colors.black26,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancelar', style: TextStyle(color: Colors.white54)),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(context);
-              final resolution = isUser
-                ? 'Resolvida a favor do usuário pelo administrador'
-                : 'Resolvida a favor do provedor pelo administrador';
-              _updateDisputeStatus(
-                dispute, 
-                resolveFor,
-                resolution: resolution,
-                notes: notesController.text.isNotEmpty ? notesController.text : null,
-              );
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: isUser ? Colors.blue : Colors.green,
-            ),
-            child: Text(
-              'Confirmar',
-              style: const TextStyle(color: Colors.white),
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   /// v617: localiza uma disputa Nostr carregada pelo orderId (aberta ou resolvida)
@@ -2927,34 +3360,6 @@ class _PlatformAdminScreenState extends State<PlatformAdminScreen> {
         SnackBar(content: Text('Erro ao arquivar: $e'), backgroundColor: Colors.red),
       );
     }
-  }
-
-  void _showCancelDisputeDialog(Dispute dispute) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1A1A2E),
-        title: const Text('Cancelar Disputa', style: TextStyle(color: Colors.white)),
-        content: Text(
-          'Cancelar a disputa ${dispute.id.substring(0, 8)}...?\n\nIsso marca a disputa como cancelada sem resolução.',
-          style: const TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Não', style: TextStyle(color: Colors.white54)),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _updateDisputeStatus(dispute, 'cancelled', resolution: 'Cancelada pelo administrador');
-            },
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-            child: const Text('Cancelar Disputa', style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
   }
 
   // ========== RECALCULAR TAXAS ==========

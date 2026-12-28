@@ -3,6 +3,18 @@ import 'package:flutter/material.dart';
 
 /// Stub para web/Windows/Linux - Breez SDK não funciona nessas plataformas
 class BreezProvider with ChangeNotifier {
+  /// v979: no stub (web/teste) nunca ha historico real.
+  bool get lastListPaymentsOk => false;
+
+  Future<void> syncWalletForReconcile() async {}
+
+  Future<List<Map<String, dynamic>>?> listarHistoricoCompleto() async => null;
+  Future<Map<String, dynamic>?> enviarInvoiceDaOrdem(
+      String orderId, String invoice,
+      {String? hashValidado, bool falhaConfirmada = false}) async => null;
+  Future<Map<String, dynamic>> Function(String) consultaDeEnvios() =>
+      (_) async => {'error': 'Carteira indisponível'};
+
   bool get isInitialized => false;
   bool get isLoading => false;
   bool get isInitializing => false;
@@ -77,7 +89,7 @@ class BreezProvider with ChangeNotifier {
 
   Future<Map<String, dynamic>> prepareBrixManualPayment({
     required String destination,
-    required int totalSats,
+    required int amountSats,
     String? comment,
   }) async {
     return {

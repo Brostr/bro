@@ -118,7 +118,7 @@ The app discovers coordinators automatically; users pick one in **Settings → C
 
 | Platform | Link | Status |
 |----------|------|--------|
-| 🤖 Android (Latest) | [📥 Download APK](https://github.com/Brostr/bro/releases/latest/download/app-release.apk) | ✅ Available |
+| 🤖 Android (Latest) | [📥 Download APK](https://github.com/Brostr/bro/releases/latest/download/bro-latest.apk) | ✅ Available |
 | ⚡ Zapstore (Android) | [📥 Bro on Zapstore](https://zapstore.dev/apps/app.bro.mobile) | ✅ Available |
 | 🍎 iOS Beta | [TestFlight](https://testflight.apple.com/join/rkHbPQ94) | ✅ Available |
 | 🤖 Google Play | Coming soon | 🔜 |

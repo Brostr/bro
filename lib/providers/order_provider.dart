@@ -1,9 +1,14 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform, visibleForTesting;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform, mapEquals, visibleForTesting, ValueNotifier;
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:bro_app/services/relay_service.dart';
+import 'package:bro_app/utils/payment_proof.dart';
+import 'package:bro_app/utils/proof_payload.dart';
+import 'package:bro_app/services/provider_payment_guard.dart';
+import 'package:bro_app/utils/bolt11.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import '../services/api_service.dart';
@@ -18,7 +23,37 @@ import '../models/order.dart';
 import '../config.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
+/// A navegação pode trazer um orçamento que já inclui as taxas.
+/// A base vem da ordem, no mesmo arredondamento do pagamento automático.
+int? platformFeeBasisSats(Order? order) {
+  if (order == null) return null;
+  final raw = order.btcAmount * 100000000;
+  if (!raw.isFinite || raw <= 0) return null;
+  final sats = raw.round();
+  return sats > 0 ? sats : null;
+}
+
+Future<bool> requestOrderPlatformFee(Order? order) async {
+  final basis = platformFeeBasisSats(order);
+  if (order == null || basis == null || order.id.isEmpty) return false;
+  final saved = order.metadata?['feePaymentHash'];
+  if (saved != null && saved is! String) return false;
+  return PlatformFeeService.sendPlatformFee(
+    orderId: order.id,
+    feeOrder: order,
+    totalSats: basis,
+    knownFeeHash: saved as String?,
+    referenciaDaOrdem: OrderProvider.referenciaDaTaxa(order),
+  );
+}
+
 class OrderProvider with ChangeNotifier {
+  /// v1012 (C57): sinal local e específico de alteração de vínculo de taxa
+  /// (feePaymentHash salvo em memória). Não expõe hash nem montante e não
+  /// dispara notifyListeners global. A carteira aberta escuta para refazer
+  /// índice e filtro da lista já em memória.
+  final ValueNotifier<int> feeLinkRevision = ValueNotifier<int>(0);
+
   final ApiService _apiService = ApiService();
   final NostrService _nostrService = NostrService();
   final NostrOrderService _nostrOrderService = NostrOrderService();
@@ -29,7 +64,20 @@ class OrderProvider with ChangeNotifier {
   bool _isLoading = false;
   String? _error;
   bool _isInitialized = false;
-  String? _currentUserPubkey;
+  String? _activePubkey;
+  String? get _currentUserPubkey => _activePubkey;
+  set _currentUserPubkey(String? next) {
+    if (_activePubkey != next) _receiptSessionEpoch++;
+    _activePubkey = next;
+  }
+
+  // v1012 (C65-B): vínculo local de recibo (somente memória/disco local).
+  // Não alimenta metadata, cobrança, publicação nem rede.
+  int _receiptSessionEpoch = 0;
+  Object? _receiptOwnerToken;
+  bool _receiptObserverInstalled = false;
+  bool _disposed = false;
+  static Object? _activeReceiptOwnerToken;
   bool _isProviderMode = false;  // Modo provedor ativo (para UI, n�?£o para filtro de ordens)
 
   // PERFORMANCE: Throttle para evitar syncs/saves/notifies excessivos
@@ -45,12 +93,125 @@ class OrderProvider with ChangeNotifier {
   bool _autoRepairDoneThisSession = false; // v256: Auto-repair roda apenas UMA VEZ por sessao
   DateTime? _syncUserStartedAt; // v259: Timestamp de quando sync user iniciou (para detectar lock stale)
   DateTime? _syncProviderStartedAt; // v259: Timestamp de quando sync provider iniciou
+
+  /// v983 [B5]: pubkey cuja carga do disco ja foi disparada no boot.
+  String? _bootLoadPubkey;
+
+  /// v983 [B5]: future da carga do boot. `initialize` espera o MESMO future
+  /// em vez de zerar a lista e ler o disco de novo.
+  Future<void>? _bootLoadFuture;
+
+  /// v983 [B5]: `true` enquanto a leitura do disco da pubkey atual nao
+  /// terminou. O save nao pode gravar antes disso - senao uma lista vazia
+  /// (estado inicial) sobrescreve o disco com as ordens.
+  bool _discoCarregando = false;
+
+  /// v983 [R4]: um save foi pedido durante a leitura do disco e precisa
+  /// rodar quando ela terminar (adiado, nao descartado).
+  bool _saveAdiadoPelaLeitura = false;
+
+  /// v983 [R4]: quantos saves adiados foram executados (diagnostico/teste).
+  @visibleForTesting
+  int debugSavesAdiadosExecutados = 0;
+
+  /// v983 [F5]: um gatilho (push/RT) chegou durante um sync do provedor.
+  /// Roda uma vez quando o sync atual terminar.
+  bool _providerSyncQueued = false;
+
+  /// v983 [F5]: marca o gatilho engolido. `true` = havia sync em andamento.
+  @visibleForTesting
+  bool _agendarGatilhoDoProvedor() {
+    if (!_isSyncingProvider) return false;
+    _providerSyncQueued = true;
+    broLog('v983 [F5]: sync do provedor em andamento - gatilho agendado');
+    return true;
+  }
+
+  /// v983 [F5]: consome o gatilho agendado. `true` = precisa rodar de novo.
+  @visibleForTesting
+  bool _consumirGatilhoDoProvedor() {
+    if (!_providerSyncQueued) return false;
+    _providerSyncQueued = false;
+    return true;
+  }
+
+  @visibleForTesting
+  bool debugAgendarGatilhoDoProvedorForV983() => _agendarGatilhoDoProvedor();
+
+  @visibleForTesting
+  bool debugConsumirGatilhoDoProvedorForV983() => _consumirGatilhoDoProvedor();
+
+  @visibleForTesting
+  void debugSetSyncingProviderForV983(bool v) => _isSyncingProvider = v;
+
+  /// v1003: simula um sync de usuário em andamento (teste do polling da tela).
+  @visibleForTesting
+  void debugSetSyncingUserForV1003(bool v) {
+    _isSyncingUser = v;
+    _syncUserStartedAt = v ? DateTime.now() : null;
+  }
+
+  /// v1003: o re-run do v806 ficou agendado?
+  @visibleForTesting
+  bool get debugUserSyncQueuedForV1003 => _userSyncQueued;
+
+  /// v983 [F4]: o historico do provedor ja foi carregado nesta sessao.
+  /// Depois da primeira carga ele nao bloqueia mais o sync.
+  bool _providerHistoryLoadedThisSession = false;
+
+  /// v983 [N1]: pede uma nova carga do historico do provedor.
+  ///
+  /// O sync nao dispara mais o historico a cada ciclo (o resultado era
+  /// descartado e o fallback de relay de 38-50 s podia sobrepor). Quem
+  /// precisa de dado fresco - a tela de historico - chama isto.
+  void forceProviderHistoryForV983() {
+    _providerHistoryLoadedThisSession = false;
+  }
+
+  /// v983 [N1]: quando o historico do provedor foi atualizado pela ultima vez.
+  DateTime? _lastProviderHistoryAt;
+
+  /// v983 [N1]: intervalo do refresh automatico em segundo plano.
+  static const Duration providerHistoryRefreshInterval =
+      Duration(minutes: 10);
+
+  /// v983 [N1]: `true` quando ja passou do intervalo de refresh.
+  ///
+  /// O auditor pediu que o historico volte a ser automatico: ao abrir a tela
+  /// e a cada 10 min em segundo plano, sem sobrepor uma busca em andamento.
+  @visibleForTesting
+  bool precisaAtualizarHistoricoDoProvedor(DateTime agora) {
+    if (_isSyncingProvider) return false; // nao sobrepor
+    final ultimo = _lastProviderHistoryAt;
+    if (ultimo == null) return true;
+    return agora.difference(ultimo) >= providerHistoryRefreshInterval;
+  }
+
+  /// v983 [N1]: marca que o historico foi atualizado agora.
+  void marcarHistoricoDoProvedorAtualizado() {
+    _lastProviderHistoryAt = DateTime.now();
+  }
   static const int _maxSyncDurationSeconds = 60; // v390: Max 1 min de sync antes de forcar reset (was 120)
   static const int _maxRepairBatchSize = 3; // v390: Max 3 ordens reparadas por sessao (was 5)
   final Set<String> _ordersNeedingUserPubkeyFix = {}; // v257: Ordens com userPubkey corrompido
   bool _didMigratePlainTextBillCode = false; // v388: one-time migration
   DateTime? _lastUserSyncTime; // Timestamp do �?ºltimo sync de usu�?¡rio
   DateTime? _lastProviderSyncTime; // Timestamp do �?ºltimo sync de provedor
+  /// v983 [CPU]: cache do provedor CANONICO por ordem (1 h).
+  ///
+  /// O ghost-check consultava `fetchOrderProviderPubkey` para cada ordem
+  /// terminal a cada sync (40 consultas em 10 min, cada uma abrindo 7
+  /// WebSockets). O canonico de uma ordem terminal nao muda.
+  final Map<String, String> _canonicalCache = {};
+  final Map<String, DateTime> _canonicalCacheAt = {};
+
+  /// v983 [CPU]: cache de descriptografia de comprovante por
+  /// `ordemId|texto-cifrado`. Valor vazio = tentou e falhou (não repete).
+  ///
+  /// O auditor mediu 171 descriptografias/h contra 1/h no v982, e 86
+  /// falhas/h. Cada NIP-44 custa ~90 ms no isolate da UI.
+  final Map<String, String> _proofDecryptCache = {};
+
   static const int _minSyncIntervalSeconds = 30; // v390: was 15 // Intervalo m�?­nimo entre syncs autom�?¡ticos
   Timer? _saveDebounceTimer; // Debounce para _saveOrders
   Timer? _notifyDebounceTimer; // Debounce para notifyListeners
@@ -142,8 +303,29 @@ class OrderProvider with ChangeNotifier {
     // SEMPRE filtrar por usu�?¡rio - mesmo no modo provedor!
     // No modo provedor, mostramos ordens dispon�?­veis em tela separada, n�?£o aqui
     final filtered = _orders.where((o) {
-      // REGRA 1: Ordens SEM userPubkey s�?£o rejeitadas (dados corrompidos/antigos)
+      // REGRA 1 (v923): ordem SEM userPubkey só é rejeitada se NÃO for minha
+      // como provedor.
+      //
+      // Antes: `if (userPubkey vazio) return false` ? incondicional. Isso
+      // escondia do histórico do provedor toda ordem cujo userPubkey não
+      // chegou. Medido no aparelho (v922):
+
+
+
+      // caminho (snapshot do watchtower monta 'userPubkey': '').
+      //
+      // O motivo original era barrar dado corrompido. Mas uma ordem com
+      // providerId == eu é prova de fluxo real: eu sou o Bro dela. Esconder
+      // isso é perder histórico — exatamente o que a usuária reclamou.
+      // A REGRA 3 (providerId == eu) já cobre a posse.
+      //
+      // Não exigimos status terminal: o provedor precisa ver a ordem em
+      // qualquer estado (pendente, aceita, em disputa). Filtrar por status é
+      // responsabilidade de quem consome a lista, não da REGRA 1.
       if (o.userPubkey == null || o.userPubkey!.isEmpty) {
+        if (o.providerId == _currentUserPubkey) {
+          return true;
+        }
         return false;
       }
       
@@ -153,25 +335,22 @@ class OrderProvider with ChangeNotifier {
       // REGRA 3: Ordem que este usu�?¡rio aceitou como Bro (providerId)
       final isMyProviderOrder = o.providerId == _currentUserPubkey;
 
-      // REGRA 4 (v348): Se sou 'provedor' mas metadata indica que participei
-      // apenas como mediador/admin, NAO mostrar na lista
-      if (isMyProviderOrder && !isOwner) {
-        final meta = o.metadata;
-        if (meta != null && meta['disputeProviderPaidBy'] == 'admin') {
-          return false;
-        }
-      }
+      // v896 [CRITICO]: a REGRA 4 do v348 escondia da lista as ordens onde o
+      // admin reembolsou o provedor numa disputa. O provedor perdia o
+      // historico de uma ordem que ele PAGOU e foi reembolsado (caso
 
-      if (!isOwner && !isMyProviderOrder) {
-      }
-
+      // apagar o registro. O calculo de saldo ja trata o reembolso
+      // separadamente (disputeProviderPaid/disputeProviderPaidAt).
       return isOwner || isMyProviderOrder;
     }).toList();
     
     // Log apenas quando h�?¡ filtros aplicados
     if (_orders.length != filtered.length) {
     }
-    return filtered;
+    // v1000: uma entrada por id (a primeira: é a que os updates por
+    // indexWhere alteram). Repetida em memória contava 2x no saldo travado.
+    final vistos = <String>{};
+    return filtered.where((o) => vistos.add(o.id)).toList();
   }
 
   // Getters - USAM _filteredOrders para SEGURAN�?�?�A
@@ -312,6 +491,11 @@ class OrderProvider with ChangeNotifier {
       if (inOrders != null && terminalStatuses.contains(inOrders.status)) {
         return false;
       }
+      // v1003: a cópia da lista rápida do watchtower vem sem comprador; a
+      // minha própria ordem pendente aparecia em Disponíveis.
+      if (inOrders != null && inOrders.userPubkey == _currentUserPubkey) {
+        return false;
+      }
       return true;
     }));
   }
@@ -378,7 +562,23 @@ class OrderProvider with ChangeNotifier {
 
     int locked = 0;
     for (final o in _filteredOrders) {
-      // v560: SO travar ordens onde sou o buyer (vou pagar ao Bro)
+      // v944: REVERTIDO o v942. Ele trocava a condicao para
+      //   isMine = userPubkey == eu || userPubkey vazio
+      // e isso travava o saldo do PROVEDOR.
+      //
+      // Pela REGRA 1 de _filteredOrders, as UNICAS ordens com userPubkey
+      // vazio que entram na lista sao aquelas em que EU SOU O PROVEDOR:
+      //   if (userPubkey vazio) { if (providerId == eu) return true;
+      //                           return false; }
+      //
+      // Entao o v942 travava os sats de quem vai RECEBER (a garantia do
+      // tier usa esse numero -> podia impedir de aceitar ordens e sacar)
+      // e NAO travava o comprador (a ordem dele nem aparece na lista).
+      //
+      // Medido com OrderProvider real: provedor com userPubkey vazio
+      // travava 58.771 sats no v942; 0 no v939.
+      //
+      // v560: SO travar ordens onde sou o buyer (vou pagar ao Bro).
       if (o.userPubkey != _currentUserPubkey) continue;
 
       // Nao contar ordens terminais (ja foram resolvidas)
@@ -392,9 +592,61 @@ class OrderProvider with ChangeNotifier {
       // não paga (pending/draft) → não trava.
       if (!hasHash && !isPaidStatus) continue;
 
-      // v560: usar total = base + fee canonica (mesmo valor que o consumidor
-      // ve como "Total Pago" e que sera pago ao Bro)
-      final sats = o.totalInvoiceSats;
+      // v939: travar o valor REAL que vai sair da carteira, nao so a
+      // invoice do Bro. O pagamento custa `totalInvoiceSats` + taxa de
+      // rede (preparedNetworkFeeSats), e o pre-check de payInvoice exige
+      // esse total. Travar so a invoice deixava a diferenca "livre" para
+      // ser gasta em outra ordem ? e na confirmacao faltava saldo.
+      //
+
+      // A folga de 1.108 sats era exatamente a taxa da plataforma (2%).
+      // Se a taxa de rede passasse disso, o pagamento falhava.
+      //
+      // v940b: a margem precisa cobrir DUAS coisas, nao uma:
+      //
+      // 1. A taxa de rede do Spark (0,1%-1% da invoice).
+      // 2. A tolerancia de validacao da invoice: order_status_screen.dart:5143
+      //    e main.dart:1043 aceitam invoice ate `expectedWithFee * 1.03`.
+      //    Ou seja, o provedor pode cobrar ate 3% acima do esperado e o
+      //    app paga. Travar so +2% deixava 571 sats descobertos no caso
+
+      //
+      // v944: 3% + PISO FIXO. O auditor mediu que 3% sozinho nao cobre
+      // ordem pequena: a taxa Lightning tem componente fixo. Numa ordem
+      // de R$ 10 (~2.300 sats, limite do tier trial) a taxa pode passar
+      // de 5%. E se o provedor mandar a invoice no teto aceito (+3%),
+      // a margem inteira vai para a tolerancia e nao sobra nada.
+      //
+      // Piso de 250 sats cobre a taxa fixa das ordens pequenas. Para
+      // ordens grandes o percentual domina e o piso nao muda nada.
+      // Direcao do erro continua fail-closed: trava mais, nunca menos.
+      // v952: formula do auditor ? teto + reserva, com constantes
+      // compartilhadas (AppConfig.invoiceToleranceFactor etc).
+      //
+      //   teto    = ceil(total * 1.03)   <- maximo que o app aceita pagar
+      //   reserva = max(250, ceil(teto * 1%))  <- taxa de rede
+      //   trava   = teto + reserva
+      //
+      // O piso de 250 cobre a taxa fixa das ordens pequenas; o 1% cobre
+      // as grandes. Antes era `* 1.03 + 250` fixo, que numa ordem de
+      // 300 mil sats deixava a taxa de rede descoberta.
+      final teto =
+          (o.totalInvoiceSats * AppConfig.invoiceToleranceFactor).ceil();
+      final reservaPercentual =
+          (teto * AppConfig.networkFeeReservePercent).ceil();
+      final reserva = reservaPercentual > AppConfig.networkFeeReserveFloorSats
+          ? reservaPercentual
+          : AppConfig.networkFeeReserveFloorSats;
+      // v1008 [D7]: a taxa da plataforma (2%) é um SEGUNDO pagamento, com
+      // taxa de rede própria. Sem reservar esse custo, o comprador confirma
+      // com o saldo exato da invoice e a taxa falha por saldo insuficiente
+      // (medido 15/12: taxa 2 sats, rede 3 sats, saldo 2). A reserva é o
+      // piso de 10 sats (cobre a rede observada de 3-4 sats com margem).
+      final taxaPlataforma = (o.totalInvoiceSats * AppConfig.platformFeePercent).round();
+      final reservaDaTaxa = taxaPlataforma > 0
+          ? taxaPlataforma + AppConfig.feeNetworkReserveFloorSats
+          : 0;
+      final sats = teto + reserva + reservaDaTaxa;
       if (sats > 0) {
         locked += sats;
         final kind = !hasHash
@@ -439,9 +691,6 @@ class OrderProvider with ChangeNotifier {
   // quando o relay n�?£o retorna o evento de conclus�?£o mais recente
   final Map<String, Order> _savedOrdersCache = {};
 
-  // R5c: reconcile em background chegou durante um sync — re-aplicar no fim.
-  bool _pendingR5cReconcile = false;
-
   /// R5c: merge ADITIVO do resultado do reconcile de relay
   /// (NostrOrderService.lastRelayReconcileResult) nas listas visíveis.
   /// Regras (mesmas travas do syncProvider):
@@ -468,6 +717,21 @@ class OrderProvider with ChangeNotifier {
               relayOrder,
             ];
             merged++;
+          } else if (relayOrder.status == 'pending') {
+            // v1003: a cópia da lista rápida do watchtower não tem o
+            // comprador (o backend o omite da lista pública); a do relay tem.
+            final i = _availableOrdersForProvider.indexWhere((o) =>
+                o.id == relayOrder.id && (o.userPubkey ?? '').isEmpty);
+            final comprador = relayOrder.userPubkey ?? '';
+            if (i != -1 && _hex64.hasMatch(comprador)) {
+              _availableOrdersForProvider = [
+                for (var k = 0; k < _availableOrdersForProvider.length; k++)
+                  k == i
+                      ? _availableOrdersForProvider[k]
+                          .copyWith(userPubkey: comprador)
+                      : _availableOrdersForProvider[k],
+              ];
+            }
           }
           continue;
         }
@@ -485,11 +749,15 @@ class OrderProvider with ChangeNotifier {
         _orders.add(toAdd);
         merged++;
       } else {
-        final existing = _orders[existingIndex];
+        var existing = _orders[existingIndex];
         // SEGURANÇA: só atualizar se a ordem é minha ou que aceitei.
         final isOwnerExisting = existing.userPubkey == _currentUserPubkey;
         final isProviderExisting = existing.providerId == _currentUserPubkey;
         if (!isOwnerExisting && !isProviderExisting) continue;
+        // v1003: ordem que aceitei pela lista rápida, sem comprador.
+        if (isProviderExisting && _preencherComprador(existingIndex, relayOrder.userPubkey)) {
+          existing = _orders[existingIndex];
+        }
         // Status finais não regridem (mesma trava do syncProvider).
         const protectedStatuses = ['cancelled', 'completed', 'liquidated'];
         if (protectedStatuses.contains(existing.status)) continue;
@@ -508,8 +776,124 @@ class OrderProvider with ChangeNotifier {
     }
   }
 
+  static final RegExp _hex64 = RegExp(r'^[0-9a-f]{64}$');
+
+  /// v1003: completa o comprador de uma ordem que eu aceitei e que chegou
+  /// sem ele (lista rápida do watchtower, R5b: o backend omite o comprador
+  /// da lista pública, v695/v790). Só preenche vazio; nunca troca um
+  /// comprador já conhecido nem aceita a mim mesmo como comprador.
+  ///
+  /// Sem o comprador, o aceite saía com `userPubkey` e `p` vazios desde
+  /// 17/11, e os updates do provedor (recibo v823b, 'completed') diziam que
+  /// o comprador era o próprio provedor (`updateOrderStatus` cai no
+
+  bool _preencherComprador(int index, String? comprador) {
+    final atual = _orders[index].userPubkey ?? '';
+    if (atual.isNotEmpty) return false;
+    if (comprador == null || !_hex64.hasMatch(comprador)) return false;
+    if (comprador == _currentUserPubkey) return false;
+    _orders[index] = _orders[index].copyWith(userPubkey: comprador);
+    return true;
+  }
+
+  /// v1004: o comprador que o MEU aceite assinado nomeia (v1001), sem rede.
+  /// O aceite levou o comprador do 30078 assinado pelo dono (v1003).
+  ///
+  /// O autor do código cifrado (`billCode_senderPubkey`) NÃO serve: nada
+  /// prova que ele é o dono da ordem — qualquer chave cifra um "código" para
+  /// o provedor e passaria a receber o comprovante (revisão de código, 10/12).
+  @visibleForTesting
+  static String? compradorConhecidoLocal(Order o, String? eu) {
+    final pk = (o.metadata ?? const <String, dynamic>{})['compradorNoMeuAceite'];
+    if (pk is String && _hex64.hasMatch(pk) && pk != eu) return pk;
+    return null;
+  }
+
+  /// v1004: código cifrado de quem NÃO é o comprador conhecido é ignorado.
+  /// Qualquer chave cifra um "código" para o provedor (orderId e provedor são
+  /// públicos); sem esta trava o último a chegar trocava o código da conta
+  /// que o provedor ia pagar. Comprador desconhecido (ou corrompido como eu
+  /// mesmo) segue a regra antiga.
+  @visibleForTesting
+  static bool codigoDeOutraPessoa(Order o, String? remetente, String? eu) {
+    final dono = o.userPubkey ?? '';
+    if (!_hex64.hasMatch(dono) || dono == eu) return false;
+    return remetente != null && remetente.isNotEmpty && remetente != dono;
+  }
+
+  /// v1004: a prova de entrega que o MEU update de status já levou e que
+  /// toda republicação tem que levar de novo — o update é replaceable (`d` =
+  /// ordem + assinante) e o novo APAGA o anterior:
+  ///  - comprador: o preimage do pagamento ao provedor (v823a);
+  ///  - provedor: o recibo `received:<hash da invoice>` (v823b).
+
+  /// nudge republicou `completed` sem ele a cada ~45 s — a prova sumiu dos
+  /// relays.
+  @visibleForTesting
+  static String? atestadoParaRepublicar(Order o, String? eu) {
+    final m = o.metadata ?? const <String, dynamic>{};
+    final preimage = m['paymentPreimage'];
+    if (preimage is String && preimage.isNotEmpty) return preimage;
+    if (eu != null && eu.isNotEmpty && o.providerId == eu &&
+        m['paymentReceiptPublished'] == true) {
+      final hash = m['providerInvoiceHash'];
+      if (hash is String && _hex64.hasMatch(hash)) return 'received:$hash';
+    }
+    return null;
+  }
+
+  /// v1003: comprador de uma ordem sem ele, antes do aceite. Primeiro a
+  /// cópia do relay em memória; senão o 30078 nos relays (o assinante é o
+  /// dono, v565). Null se não achar: o aceite segue como antes.
+  Future<String?> _compradorDaOrdem(String orderId) async {
+    for (final o in [..._availableOrdersForProvider, ..._orders]) {
+      final pk = o.userPubkey ?? '';
+      if (o.id == orderId && _hex64.hasMatch(pk)) return pk;
+    }
+    try {
+      final dados = await _nostrOrderService
+          .fetchOrderFromNostr(orderId)
+          .timeout(const Duration(seconds: 4), onTimeout: () => null);
+      final pk = dados?['userPubkey'];
+      if (pk is String && _hex64.hasMatch(pk)) return pk;
+    } catch (_) {}
+    return null;
+  }
+
+  @visibleForTesting
+  void debugSeedAvailableForV1003(List<Order> seed) {
+    _availableOrdersForProvider = [..._availableOrdersForProvider, ...seed];
+  }
+
+  /// Completa a ordem local com o que veio no histórico do provedor.
+  void _completarComOHistorico(int existingIndex, Order provOrder) {
+    // v996: ordem aceita sem hora do aceite (veio do snapshot/relay
+    // antes do v996) — completa com a do snapshot. Sem isso o botão
+    // "abrir disputa" do provedor nunca aparecia.
+    if (_orders[existingIndex].acceptedAt == null && provOrder.acceptedAt != null) {
+      _orders[existingIndex] = _orders[existingIndex].copyWith(acceptedAt: provOrder.acceptedAt);
+    }
+    // v1003: mesma ideia para o comprador (aceite pela lista rápida).
+    if (_orders[existingIndex].providerId == _currentUserPubkey) {
+      _preencherComprador(existingIndex, provOrder.userPubkey);
+    }
+  }
+
+  @visibleForTesting
+  void debugCompletarComOHistoricoForV1003(Order provOrder) {
+    final i = _orders.indexWhere((o) => o.id == provOrder.id);
+    if (i != -1) _completarComOHistorico(i, provOrder);
+  }
+
   // R5c: hooks de teste (@visibleForTesting) — mesmo padrão dos hooks do
   // NostrOrderService (R5b). Não alteram nenhum caminho de produção.
+  /// v964: injeta a chave privada para o teste de NIP-44 real (T2).
+  @visibleForTesting
+  void debugSetPrivateKeyForV964(String privkeyHex, String pubkeyHex) {
+    _nostrService.setKeys(privkeyHex, pubkeyHex);
+    _nostrOrderService.setDecryptionKey(privkeyHex);
+  }
+
   @visibleForTesting
   void debugSetCurrentUserPubkeyForR5c(String pubkey) {
     _currentUserPubkey = pubkey;
@@ -520,8 +904,105 @@ class OrderProvider with ChangeNotifier {
     _orders.addAll(seed);
   }
 
+  /// v983 [R4]: limpa a lista em memoria (teste da remocao da ultima ordem).
+  @visibleForTesting
+  void debugClearOrdersForV983() {
+    _orders = [];
+  }
+
+  /// v983 [DINHEIRO]: expoe o estado que o teste do fail-closed do v791
+  /// precisa conferir (ordem saiu de `_orders`, nada salvo como accepted).
+  @visibleForTesting
+  List<Order> get debugOrdersForV983 => List.unmodifiable(_orders);
+
+  /// v983 [PERF]: expoe o save coalescido para o teste do debounce.
+  @visibleForTesting
+  Future<void> debugSaveOrdersForV983() => _saveOrders();
+
+  /// v983 [PERF]: expoe o flush (grava sem debounce).
+  @visibleForTesting
+  Future<void> debugFlushSaveForV983() => _flushSave();
+
+  @visibleForTesting
+  String? get debugErrorForV983 => _error;
+
+  /// v983 [DINHEIRO]: hook de teste - substitui a publicacao do aceite.
+  /// `true` = publicado; `false` = nenhum relay deu OK.
+  @visibleForTesting
+  static Future<bool> Function()? acceptPublishOverrideForV983;
+
+  /// v983 [DINHEIRO]: hook de teste - substitui o pre-check de corrida.
+  @visibleForTesting
+  static Future<String?> Function()? racePrecheckOverrideForV983;
+
+  /// v983 [F3]: hook de teste - substitui a publicacao da republicacao.
+  @visibleForTesting
+  static Future<bool> Function({
+    required String orderId,
+    String? paymentProof,
+  })? republishPublishOverrideForV983;
+
+  /// v983 [F3]: hook de teste - substitui `fetchProofFromRelay`.
+  @visibleForTesting
+  static Future<Map<String, String>?> Function(String orderId)?
+      proofFetchOverrideForV983;
+
+  /// v983 [F4]: hook de teste - substitui `fetchPendingOrders`.
+  @visibleForTesting
+  static Future<List<Order>> Function()? pendingOrdersOverrideForV983;
+
+  /// v983 [F4]: hook de teste - substitui `fetchProviderOrders`.
+  @visibleForTesting
+  static Future<List<Order>> Function()? providerHistoryOverrideForV983;
+
+  /// v983 [F4]: exp?e a lista de Dispon?veis para teste.
+  @visibleForTesting
+  List<Order> get debugAvailableOrdersForV983 =>
+      List<Order>.unmodifiable(_availableOrdersForProvider);
+
+  /// v983 [F4]: roda um ciclo de sync do provedor para teste.
+  @visibleForTesting
+  Future<void> debugSyncProviderForV983() =>
+      syncAllPendingOrdersFromNostr(force: true);
+
   @visibleForTesting
   void debugApplyR5cReconcileMerge() => _applyR5cReconcileMerge();
+
+  /// v936: expõe o ghost-check local para teste.
+  ///
+  /// `_removeGhostProviderOrders` é síncrono e é o que decide se uma ordem
+  /// terminal do provedor some do histórico. O teste v897 anterior verificava
+  /// só o getter `orders`, então continuava verde com a correção desligada.
+  @visibleForTesting
+  void debugRemoveGhostProviderOrdersForV936(String userPubkey) =>
+      _removeGhostProviderOrders(userPubkey);
+
+  /// v1000: expõe o cross-check contra o Nostr (v520) para teste.
+  @visibleForTesting
+  Future<void> debugRemoveGhostsAgainstNostrForV1000(String userPubkey) =>
+      _removeGhostsAgainstNostr(userPubkey);
+
+  /// v1003: ordem -> quando o `/canonical` dela foi consultado pela cura
+  /// v769/v772 (no máximo a cada 6 h).
+  final Map<String, DateTime> _canonicoConferidoEm = {};
+
+  /// v1003: substitui `ApiService().get` no `/canonical` da cura v769/v772.
+  @visibleForTesting
+  static Future<Map<String, dynamic>?> Function(String path)?
+      apiGetCanonicoForTest;
+
+  @visibleForTesting
+  void debugMarcarCorrecaoDeUserPubkeyForV1002(String orderId) =>
+      _ordersNeedingUserPubkeyFix.add(orderId);
+
+  @visibleForTesting
+  Future<void> debugCorrigirUserPubkeysForV1002() => _fixCorruptedUserPubkeys();
+
+  /// v1002: última busca do cross-check de fantasmas (v520).
+  DateTime? _ultimoCrossCheckDeFantasmas;
+
+  /// v1002: intervalo mínimo entre duas buscas do cross-check.
+  static const Duration intervaloCrossCheckDeFantasmas = Duration(minutes: 30);
 
   // v806: hook de teste — propagação de lostRace do snapshot HTTP pro cache
   // local (caminho do syncProvider, ramo "ordem já existe em _orders").
@@ -614,6 +1095,76 @@ class OrderProvider with ChangeNotifier {
   @visibleForTesting
   List<String> debugComputeSyncOrderIdsForV809() => _computeSyncOrderIdsForV809();
 
+  /// v983 [F2a]: ids que NAO precisam mais ser buscados por `#d`.
+  ///
+  /// ## O que o auditor mediu
+  ///
+  /// 430 eventos crus / 877 KB por ciclo, `busca+dedupe = 10.842 ms` na
+  /// thread da tela. **0 copias** entre relays: cada relay traz eventos
+  /// DIFERENTES. O custo e o volume, nao o dedupe.
+  ///
+  /// ## A regra
+  ///
+  /// Ordem TERMINAL (`completed`/`liquidated`/`cancelled`) **com o
+  /// comprovante ja guardado** nao precisa mais do `#d` do complete (30081)
+  /// nem do `#d` do aceite (30079):
+  /// - o complete so serve para trazer a prova, que ja temos;
+  /// - o aceite so serve para a corrida e o "aguardando Bro" (v815d), que
+  ///   so valem enquanto a ordem esta ativa.
+  ///
+
+  /// chega atrasada). `disputed` NAO e terminal: continua em tudo.
+  ///
+  /// O `#r` continua com todos os ids (ele ja usa `since`).
+  Set<String> _computeIdsResolvidosParaD() {
+    const terminais = ['completed', 'liquidated', 'cancelled'];
+    final out = <String>{};
+    final agora = DateTime.now();
+    for (final o in _orders) {
+      if (!terminais.contains(o.status)) continue;
+      final claro = o.metadata?['proofImage'];
+      final temClaro = claro is String &&
+          claro.isNotEmpty &&
+          !claro.startsWith('[encrypted:');
+      final temCache = getProofImageFromCache(o.id) != null;
+      if (temClaro || temCache) {
+        out.add(o.id);
+        continue;
+      }
+      // v1003: o comprovante CIFRADO já está guardado na ordem (o v809
+      // grava `proofImage_nip44` mesmo quando não decifra). Medido em 09/12
+      // no Android (modo usuário, sync a cada ~16 s): 12 ordens concluídas
+      // recentes cujo comprovante não abria (HMAC) ou nunca foi aberto
+      // voltavam a cada ciclo — 610 a 872 KB por relay, ~2,3 MB por ciclo
+      // só em 3 relays. Busca uma vez por sessão e depois a cada 6 h: se o
+      // provedor reenviar uma cópia que abre, ela ainda chega.
+      final cifrado = o.metadata?['proofImage_nip44'];
+      if (cifrado is! String || cifrado.length < 100) continue;
+      final ultima = _cifradoRebuscadoEm[o.id];
+      if (ultima != null &&
+          agora.difference(ultima) < const Duration(hours: 6)) {
+        out.add(o.id);
+      } else {
+        _cifradoRebuscadoEm[o.id] = agora;
+      }
+    }
+    return out;
+  }
+
+  /// v1003: ordem terminal com comprovante só cifrado -> quando ele foi
+  /// buscado de novo pela última vez nesta sessão.
+  final Map<String, DateTime> _cifradoRebuscadoEm = {};
+
+  /// v1003: simula a passagem do tempo desde a última busca do cifrado.
+  @visibleForTesting
+  void debugEnvelhecerRebuscaDoCifradoForV1003(Duration d) {
+    _cifradoRebuscadoEm.updateAll((_, t) => t.subtract(d));
+  }
+
+  @visibleForTesting
+  Set<String> debugComputeIdsResolvidosParaD() =>
+      _computeIdsResolvidosParaD();
+
   // v809: aplica SÓ o metadata do proof a uma ordem já terminal (caminho do
   // early-continue de protectedStatuses). Status/providerId intocados.
   // Retorna true se aplicou (o caller faz continue).
@@ -629,18 +1180,42 @@ class OrderProvider with ChangeNotifier {
     if (!hasProofData || hasDecryptedProof) return false;
     final proofImageNip44 = update['proofImage_nip44'] as String?;
     final senderPubkey = update['eventAuthorPubkey'] as String? ?? update['providerId'] as String?;
+    // v962b: nao tentar decifrar comprovante de ordem em que NAO sou o
+    // destinatario. O auditor confirmou que a falha de HMAC e esperada
+    // nesse caso (a chave nao abre mesmo), mas tentar gera um aviso de erro
+    // a cada sync e gasta processamento a toa.
+    final proofRecipient = update['proofRecipientPubkey'] as String?;
+    final souDestinatario = proofRecipient == null ||
+        proofRecipient.isEmpty ||
+        proofRecipient == _currentUserPubkey;
     String? decryptedProofImage;
-    if (proofImageNip44 != null && proofImageNip44.isNotEmpty) {
+    if (proofImageNip44 != null && proofImageNip44.isNotEmpty && souDestinatario) {
       final privateKey = _nostrService.privateKey;
       if (privateKey != null && senderPubkey != null) {
-        try {
-          decryptedProofImage = _nostrOrderService.decryptNip44(
-            proofImageNip44, privateKey, senderPubkey,
-          );
-          broLog('🔓 v809: proofImage descriptografado (ordem terminal) para ${existing.id.substring(0, 8)}');
-          cacheProofImage(existing.id, decryptedProofImage!);
-        } catch (e) {
-          broLog('⚠️ v809: falha ao descriptografar proofImage (terminal): $e');
+        // v1000: mesmo cache do sync (v983), com o remetente na chave: a
+        // mesma cifra com outro remetente (o evento mais novo mudou de autor)
+
+        // Android) era decifrada e falhava a cada ciclo.
+        final cacheKey =
+            '${existing.id}|${proofImageNip44.hashCode}|$senderPubkey';
+        final doCache = _proofDecryptCache[cacheKey];
+        if (doCache != null) {
+          if (doCache.isNotEmpty) decryptedProofImage = doCache;
+        } else {
+          try {
+            decryptedProofImage = _nostrOrderService.decryptNip44(
+              proofImageNip44, privateKey, senderPubkey,
+            );
+            broLog('🔓 v809: proofImage descriptografado (ordem terminal) para ${existing.id.substring(0, 8)}');
+            _proofDecryptCache[cacheKey] = decryptedProofImage;
+            if (_proofDecryptCache.length > 200) {
+              _proofDecryptCache.remove(_proofDecryptCache.keys.first);
+            }
+            cacheProofImage(existing.id, decryptedProofImage!);
+          } catch (e) {
+            _proofDecryptCache[cacheKey] = '';
+            broLog('⚠️ v809: falha ao descriptografar proofImage (terminal): $e');
+          }
         }
       }
     }
@@ -661,6 +1236,9 @@ class OrderProvider with ChangeNotifier {
       'proofReceivedAt': existing.metadata?['proofReceivedAt'] ?? proofTimeIso,
       'receipt_submitted_at': existing.metadata?['receipt_submitted_at'] ?? proofTimeIso,
     };
+    // v1000: nada novo (comprovante que não abre, já gravado) — não regravar
+    // nem acordar a UI a cada ciclo.
+    if (mapEquals(existing.metadata, updatedMetadata)) return true;
     _orders[existingIndex] = existing.copyWith(metadata: updatedMetadata);
     final p2proof = updatedMetadata['proofImage'] as String?;
     if (p2proof != null && p2proof.isNotEmpty && !p2proof.startsWith('[encrypted:')) {
@@ -705,15 +1283,34 @@ class OrderProvider with ChangeNotifier {
     await _cleanupAnonymousStorage();
     
     // Resetar estado - CR�?TICO: Limpar AMBAS as listas de ordens!
-    _orders = [];
-    _availableOrdersForProvider = [];
-    _isInitialized = false;
-    
-    // SEMPRE carregar ordens locais primeiro (para preservar status atualizados)
-    // Antes estava s�?³ em testMode, mas isso perdia status como payment_received
+    // v983 [B5]: NAO zerar nem reler o disco se o boot ja carregou esta pubkey.
+    //
+    // Medido no build 986: `disco: 56 ordens carregadas` aparecia DUAS vezes
+    // (+3,64 s e +3,81 s). O `main` cria o OrderProvider e chama
+    // `loadOrdersForUser`; depois o `create` do MultiProvider chama
+    // `initialize()` na MESMA instancia, que zerava `_orders` e lia o disco de
+    // novo. Eram duas decifragens em paralelo e a lista ficava vazia na
+    // memoria no meio - janela para gravar lista vazia por cima do disco.
+    final jaCarregado =
+        _bootLoadPubkey == _currentUserPubkey && _bootLoadFuture != null;
+    if (!jaCarregado) {
+      _orders = [];
+      _availableOrdersForProvider = [];
+      _isInitialized = false;
+
+      // SEMPRE carregar ordens locais primeiro (para preservar status atualizados)
+      // Antes estava s�?³ em testMode, mas isso perdia status como payment_received
     // NOTA: S�?³ carrega se temos pubkey v�?¡lida (preven�?§�?£o de vazamento)
-    await _loadSavedOrders();
-    
+      await _loadSavedOrders();
+    } else {
+      // Espera a MESMA carga do boot terminar (sem zerar, sem reler).
+      try {
+        await _bootLoadFuture!;
+      } catch (_) {}
+      broLog('v983 [B5]: initialize reaproveitou a carga do boot '
+          '(${_orders.length} ordens)');
+    }
+
     // ðŸ§¹ LIMPEZA: Remover ordens DRAFT antigas (n�?£o pagas em 1 hora)
     await _cleanupOldDraftOrders();
     
@@ -728,12 +1325,11 @@ class OrderProvider with ChangeNotifier {
     // voltaram aceitáveis pros provedores). Função mantida como no-op.
     await _fixIncorrectlyPaidOrders();
     
-    // ANTI RE-PAGAMENTO: registra o callback que persiste o paymentHash da taxa
-    // na ORDEM (metadata + republica no Nostr). Assim o hash sobrevive à
-    // reinstalação e o FeeReconcile consegue confirmar "já pago" pela carteira.
+    // Vínculo local: salvar uma taxa não é publicar a ordem de novo.
     PlatformFeeService.setOnFeePaidPersist((orderId, paymentHash) async {
       await _persistFeeHashOnOrder(orderId, paymentHash);
     });
+    _installReceiptObserver();
 
     // Depois sincronizar do Nostr (em background)
     if (_currentUserPubkey != null) {
@@ -744,26 +1340,142 @@ class OrderProvider with ChangeNotifier {
     _immediateNotify();
   }
 
-  /// Persiste o paymentHash da taxa na ordem (metadata) e republica no Nostr.
-  /// É o que faz o "já pago" sobreviver à reinstalação (a ordem vem do Nostr).
+  /// COORD-06: persiste o paymentHash da taxa SÓ localmente (sem republicar
+  /// a ordem no Nostr). Mantém o vínculo para o recibo e o anti re-pagamento.
   Future<void> _persistFeeHashOnOrder(String orderId, String paymentHash) async {
     try {
-      final index = _orders.indexWhere((o) => o.id == orderId);
-      if (index == -1) return;
-      final md = Map<String, dynamic>.from(_orders[index].metadata ?? {});
-      md['feePaymentHash'] = paymentHash;
-      _orders[index] = _orders[index].copyWith(metadata: md);
-      await _saveOrders();
-      // Republicar no Nostr para o marcador sobreviver à reinstalação
-      await _publishOrderToNostr(_orders[index]);
-      broLog('💾 feePaymentHash salvo na ordem ${orderId.substring(0, 8)} (anti re-pagamento)');
-    } catch (e) {
-      broLog('⚠️ _persistFeeHashOnOrder: $e');
+      if (_disposed || !_aplicarVinculoDeTaxaEmMemoria(orderId, paymentHash)) return;
+      await _flushSave();
+    } catch (_) {
+      broLog('⚠️ Não foi possível salvar a referência local da taxa');
     }
   }
+
+  /// v1012 (C57): atualiza o vínculo de taxa SÓ em memória e sinaliza a
+  /// carteira aberta (sem hash/montante e sem notifyListeners global). Não
+  /// persiste nem publica. A gravação local fica em _persistFeeHashOnOrder.
+  /// COORD-06: exige titular/ordem exatos e nunca substitui referência
+  /// conflitante (metadata ou vínculo local já existente).
+  bool _aplicarVinculoDeTaxaEmMemoria(String orderId, String paymentHash) {
+    final owner = _currentUserPubkey;
+    if (owner == null || owner.isEmpty || orderId.isEmpty) return false;
+    final normalized = Order.validReceiptLink(paymentHash);
+    if (normalized == null) return false;
+    var index = -1;
+    for (var i = 0; i < _orders.length; i++) {
+      final o = _orders[i];
+      if (o.id != orderId) continue;
+      if (index != -1 || o.userPubkey != owner) return false;
+      index = i;
+    }
+    if (index == -1) return false;
+    final target = _orders[index];
+    final md = Map<String, dynamic>.from(target.metadata ?? {});
+    final anterior = md['feePaymentHash']?.toString() ?? '';
+    if (anterior.isNotEmpty && Order.validReceiptLink(anterior) != normalized) return false;
+    final localRef = target.feeReferenceForReceipt;
+    if (localRef != null && localRef != normalized) return false;
+    if (anterior == normalized) return true;
+    md['feePaymentHash'] = normalized;
+    _orders[index] = target.copyWith(metadata: md);
+    feeLinkRevision.value++;
+    return true;
+  }
+
+  void _installReceiptObserver() {
+    if (_disposed) return;
+    final token = Object();
+    _receiptOwnerToken = token;
+    _activeReceiptOwnerToken = token;
+    _receiptObserverInstalled = true;
+    PlatformFeeService.setReceiptObserver(
+      _prepareReceiptLinkForOrder,
+      ownerFor: (id) {
+        // BRIX e marketplace não têm uma Order em _orders. Somente a fila
+        // do rateio usa o titular; eles não viram recibos de contas.
+        if (id.startsWith('brix_send_') || id.startsWith('mkt_')) {
+          return !_disposed && identical(_activeReceiptOwnerToken, token)
+              ? _currentUserPubkey
+              : null;
+        }
+        return _prepareReceiptLinkForOrder(id) == null ? null : _currentUserPubkey;
+      },
+    );
+  }
+
+  void _uninstallReceiptObserver() {
+    if (!_receiptObserverInstalled) return;
+    _receiptObserverInstalled = false;
+    if (identical(_activeReceiptOwnerToken, _receiptOwnerToken)) {
+      _activeReceiptOwnerToken = null;
+      PlatformFeeService.setReceiptObserver(null);
+    }
+    _receiptOwnerToken = null;
+  }
+
+  /// v1012 (C65-B): prepara o vínculo local de recibo para uma ordem única.
+  /// Retorna callback que só grava referência local válida (hash de fatura ou
+  /// UUID de tentativa), nunca metadata, cobrança, publicação ou rede.
+  void Function(String)? _prepareReceiptLinkForOrder(String orderId) {
+    if (_disposed) return null;
+    if (orderId.isEmpty) return null;
+    final owner = _receiptOwnerToken;
+    if (owner == null || !identical(owner, _activeReceiptOwnerToken)) {
+      return null;
+    }
+    final session = _currentUserPubkey;
+    if (session == null || session.isEmpty) return null;
+    final epoch = _receiptSessionEpoch;
+    int position() {
+      int found = -1;
+      for (var i = 0; i < _orders.length; i++) {
+        if (_orders[i].id != orderId) continue;
+        if (found != -1 || _orders[i].userPubkey != session) return -1;
+        found = i;
+      }
+      return found;
+    }
+    if (position() < 0) return null;
+    return (String reference) {
+      if (_disposed) return;
+      if (!identical(_receiptOwnerToken, owner)) return;
+      if (!identical(_activeReceiptOwnerToken, owner)) return;
+      if (_receiptSessionEpoch != epoch) return;
+      if (_currentUserPubkey != session) return;
+      final idx = position();
+      if (idx < 0) return;
+      final target = _orders[idx];
+      final normalized = Order.validReceiptLink(reference);
+      if (normalized == null || target.feeReferenceForReceipt != null) return;
+      final mdRef = target.metadata?['feePaymentHash'];
+      if (mdRef != null && mdRef.toString().isNotEmpty) return;
+      _orders[idx] = target.copyWith(localReceiptLink: normalized);
+      // O dispose cancela o debounce. Inicie a gravação do vínculo agora,
+      // sem aguardar o disco no fluxo de envio nem disparar outro pagamento.
+      unawaited(_flushSave());
+      feeLinkRevision.value++;
+    };
+  }
+
+  @visibleForTesting
+  void Function(String)? debugPrepareReceiptLinkForC65(String orderId) =>
+      _prepareReceiptLinkForOrder(orderId);
+
+  @visibleForTesting
+  void debugInstallReceiptObserverForC65() => _installReceiptObserver();
+
+  @visibleForTesting
+  bool get debugReceiptObserverInstalledForC65 => _receiptObserverInstalled;
   
   /// ðŸ§¹ SEGURAN�?�?�A: Limpar storage 'orders_anonymous' que pode conter ordens de usu�?¡rios anteriores
   /// Tamb�?©m limpa qualquer cache global que possa ter ordens vazadas
+  /// v1012 (C57b): teste do sinal em memória — não persiste, não publica e
+  /// não chama serviços.
+  @visibleForTesting
+  bool debugAplicarVinculoDeTaxaEmMemoriaForC57(
+          String orderId, String paymentHash) =>
+      _aplicarVinculoDeTaxaEmMemoria(orderId, paymentHash);
+
   Future<void> _cleanupAnonymousStorage() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -815,37 +1527,70 @@ class OrderProvider with ChangeNotifier {
 
   // Recarregar ordens para novo usu�?¡rio (ap�?³s login)
   Future<void> loadOrdersForUser(String userPubkey) async {
-    
-    // ðŸ�?� SEGURAN�?�?�A CR�?TICA: Limpar TUDO antes de carregar novo usu�?¡rio
-    // Isso previne que ordens de usu�?¡rio anterior vazem para o novo
+    // v983 [R4]: a trava do save cobre SO a leitura do disco.
+    //
+    // Antes `_discoCarregando` so voltava a `false` no `finally` do
+    // `loadOrdersForUser` INTEIRO, que inclui `syncOrdersFromNostr()` e
+    // `_removeGhostsAgainstNostr()`. Medido no aparelho (987): disco lido em
+    // +3,1 s e `initialize reaproveitou` em +20,8 s - 17,7 s em que TODO save
+    // era descartado em silencio, e o primeiro sync com dados caiu para
+    // +53,9 s (era +33 s no 986; meta 10 s).
+    //
+    // Agora:
+    // - `_bootLoadFuture` e o Future SO da leitura do disco;
+    // - `_discoCarregando` cai logo depois dela;
+    // - save pedido durante a leitura e ADIADO e executado depois.
+    _bootLoadPubkey = userPubkey;
+    _discoCarregando = true;
+    final leitura = _carregarDoDisco(userPubkey);
+    _bootLoadFuture = leitura;
+    try {
+      await leitura;
+    } finally {
+      _discoCarregando = false;
+      // v983 [R4]: executa o save que ficou adiado durante a leitura.
+      if (_saveAdiadoPelaLeitura) {
+        _saveAdiadoPelaLeitura = false;
+        debugSavesAdiadosExecutados++;
+        broLog('v983 [R4]: executando save adiado durante a leitura do disco');
+        unawaited(_saveOrders());
+      }
+    }
+    // A parte de rede continua, mas sem segurar a trava do save.
+    await _loadOrdersForUserInner(userPubkey);
+  }
+
+  /// v983 [R4]: so a leitura do disco (o que a trava do save precisa cobrir).
+  Future<void> _carregarDoDisco(String userPubkey) async {
     await _cleanupAnonymousStorage();
-    
-    // âš ï¸ N�?�?O limpar cache de collateral aqui!
-    // O CollateralProvider gerencia isso pr�?³prio e verifica se usu�?¡rio mudou
-    // Limpar aqui causa problema de tier "caindo" durante a sess�?£o
-    
     _currentUserPubkey = userPubkey;
     _orders = [];
-    _availableOrdersForProvider = [];  // Limpar tamb�?©m lista de dispon�?­veis
+    _availableOrdersForProvider = [];
     _isInitialized = false;
-    _isProviderMode = false;  // Reset modo provedor ao trocar de usu�?¡rio
-    
-    // SEGURAN�?�?�A: Atualizar chave de descriptografia NIP-44
+    _isProviderMode = false;
     _nostrOrderService.setDecryptionKey(_nostrService.privateKey);
-    
-    // Notificar IMEDIATAMENTE que ordens foram limpas
-    // Isso garante que committedSats retorne 0 antes de carregar novas ordens
     _immediateNotify();
-    
-    // Carregar ordens locais primeiro (SEMPRE, para preservar status atualizados)
     await _loadSavedOrders();
-    
-    // v406: Carregar cache de proofImages
     await _loadProofCache();
-    
-    // SEGURAN�?�?�A: Filtrar ordens que n�?£o pertencem a este usu�?¡rio
-    // (podem ter vazado de sincroniza�?§�?µes anteriores)
-    // IMPORTANTE: Manter ordens que este usu�?¡rio CRIOU ou ACEITOU como Bro!
+    _registrarComprovantesSemOrdem();
+  }
+
+  /// v1001: comprovante guardado (`proof_cache_`) cuja ordem não está mais no
+  /// aparelho. O cache sobrevive à remoção da ordem; sem este log não dá para
+
+  void _registrarComprovantesSemOrdem() {
+    final ids = _orders.map((o) => o.id).toSet();
+    final semOrdem =
+        _proofImageCache.keys.where((id) => !ids.contains(id)).toList();
+    if (semOrdem.isEmpty) return;
+    broLog('🗂️ v1001: ${semOrdem.length} comprovante(s) guardado(s) sem '
+        'ordem: ${semOrdem.take(20).map((id) => id.length > 8 ? id.substring(0, 8) : id).join(", ")}');
+  }
+
+  Future<void> _loadOrdersForUserInner(String userPubkey) async {
+    // v983 [R4]: a leitura do disco ja foi feita em `_carregarDoDisco`.
+    // Aqui roda so o que depende de rede/estado pos-disco.
+
     final originalCount = _orders.length;
     _orders = _orders.where((order) {
       // Manter ordens deste usu�?¡rio (criador)
@@ -885,6 +1630,9 @@ class OrderProvider with ChangeNotifier {
     // you can't have accepted any order.
     _removeGhostProviderOrders(userPubkey);
     
+    // v901: diagnóstico estágio-a-estágio. As 3 ordens do provedor existem no
+    // disco mas só 1 chega na tela — sem saber em qual passo as outras 2 caem,
+    // qualquer correção é chute.
     
     _isInitialized = true;
     _immediateNotify();
@@ -957,6 +1705,25 @@ class OrderProvider with ChangeNotifier {
         if (now.difference(order.createdAt) < recentGrace) {
           return true;
         }
+        // v897 [CRÍTICO]: ordem TERMINAL nunca é ghost.
+        //
+        // Antes, uma ordem concluída/disputada sem acceptedAt, sem invoice e
+        // sem proof era removida como "stamping ghost". Mas o provedor pode
+        // ter aceitado em OUTRO aparelho (acceptedAt é local) e a ordem já
+
+
+        // memória).
+        //
+        // Regra: se a ordem chegou a um estado terminal, houve fluxo real.
+        // Histórico não se apaga por falta de metadado local.
+        const terminalForGhost = [
+          'completed', 'cancelled', 'liquidated', 'disputed'
+        ];
+        if (terminalForGhost.contains(order.status)) {
+          broLog('🛡️ [v897] ordem terminal ${order.id.substring(0, 8)} '
+              '(${order.status}) mantida — não é ghost');
+          return true;
+        }
         broLog('🧹 Ghost order removida (stamping sem acceptedAt/invoice/proof, status ${order.status}): ${order.id.substring(0, 8)}');
         return false;
       }
@@ -993,26 +1760,56 @@ class OrderProvider with ChangeNotifier {
                ((o.providerId == null || o.providerId!.isEmpty) &&
                 o.status != 'pending' && o.status != 'draft')))
           .toList();
-      for (final o in selfCorrupted) {
+      // v1003: no máximo 5 ordens por rodada e cada uma a cada 6 h. Esta
+      // consulta rodava para TODAS as ordens sem provedor (inclusive as
+      // canceladas antes de alguém aceitar), uma a uma, a cada sync do modo
+      // usuário. Medido em 09/12 no iPhone: 717 respostas 429 do backend em
+      // 15 min (25 consultas por ordem). O watchtower não aprende o canônico
+      // de uma ordem antiga de uma hora para outra.
+      final agoraCanonico = DateTime.now();
+      final aConferir = selfCorrupted
+          .where((o) {
+            final ultima = _canonicoConferidoEm[o.id];
+            return ultima == null ||
+                agoraCanonico.difference(ultima) >= const Duration(hours: 6);
+          })
+          .take(5)
+          .toList();
+      var curouAlguma = false;
+      for (final o in aConferir) {
+        _canonicoConferidoEm[o.id] = agoraCanonico;
         try {
-          final wt = await ApiService().get('/canonical/${o.id}')
+          final wt = await (apiGetCanonicoForTest ?? ApiService().get)('/canonical/${o.id}')
               .timeout(const Duration(seconds: 6), onTimeout: () => null);
           final canon = wt != null && wt['known'] == true ? wt['canonical']?.toString() ?? '' : '';
           if (canon.isNotEmpty && canon != userPubkey) {
             final idx = _orders.indexWhere((x) => x.id == o.id);
             if (idx != -1) {
               _orders[idx] = _orders[idx].copyWith(providerId: canon);
+              curouAlguma = true;
               broLog('🩹 v769: providerId self curado → canônico ${canon.substring(0, 8)} em ${o.id.substring(0, 8)}');
             }
           }
         } catch (_) {}
       }
-      if (selfCorrupted.isNotEmpty) await _saveOnlyUserOrders();
+      // v1003: gravava a lista inteira no disco a cada sync, mesmo sem cura.
+      if (curouAlguma) await _saveOnlyUserOrders();
 
       final providerOrdersInCache = _orders
           .where((o) => o.providerId == userPubkey && o.userPubkey != userPubkey)
           .toList();
       if (providerOrdersInCache.isEmpty) return;
+      // v1002: o cross-check baixa TODOS os meus 30079/30080/30081 dos 3
+      // relays — os 30081 trazem a foto do comprovante (medido 09/12 no
+      // iPhone: 4,6 MB) — e rodava depois de CADA sync do modo usuário.
+      // Remover fantasma não é urgente; pular a checagem só adia a remoção.
+      final agora = DateTime.now();
+      final ultimo = _ultimoCrossCheckDeFantasmas;
+      if (ultimo != null &&
+          agora.difference(ultimo) < intervaloCrossCheckDeFantasmas) {
+        return;
+      }
+      _ultimoCrossCheckDeFantasmas = agora;
       final acceptedIds = await _nostrOrderService
           .fetchAcceptedOrderIdsForProvider(userPubkey)
           .timeout(const Duration(seconds: 10), onTimeout: () => <String>{});
@@ -1037,12 +1834,30 @@ class OrderProvider with ChangeNotifier {
           if (order.acceptedAt != null) {
             return true;
           }
+          // v1000: ordem em que ESTE aparelho enviou o comprovante não é
+          // fantasma: eu paguei a conta. Apagar aqui levava junto o
+          // comprovante guardado, e o relay pode já ter perdido o 30081
+
+          if (_enviouComprovanteDaqui(order)) {
+            broLog('🛡️ v1000: ${order.id.substring(0, 8)} mantida — '
+                'comprovante enviado deste aparelho');
+            return true;
+          }
           // vSEC-fix: ordem TERMINAL (completed/cancelled/liquidated) NUNCA é
           // ghost — ela foi levada a um estado final por um fluxo real. Remover
           // seria perda de histórico. Manter sempre.
           // (v656: a exceção de race-perdida para terminais é tratada num passo
           // async separado logo abaixo, fora deste .where() síncrono.)
-          const terminalStatuses = ['completed', 'cancelled', 'liquidated'];
+      // v894/v936: 'disputed' tambem e terminal AQUI (anti-ghost).
+      //
+      // Este bloco e o ghost-check: ele decide se uma ordem some do
+      // historico. Ordem em disputa ? aberta ou resolvida ? nao pode sumir.
+
+      //
+      // ATENCAO: 'disputed' aqui e SO para anti-ghost. Nas listas de
+      // DINHEIRO (committedSats, reembolso, sync) ele NAO entra ? disputa
+      // aberta ainda vai ser resolvida. Ver v935.
+          const terminalStatuses = ['completed', 'cancelled', 'liquidated', 'disputed'];
           if (terminalStatuses.contains(order.status)) {
             return true;
           }
@@ -1067,14 +1882,48 @@ class OrderProvider with ChangeNotifier {
       final terminalGhosts = _orders.where((o) =>
         o.providerId == userPubkey &&
         o.userPubkey != null && o.userPubkey!.isNotEmpty && o.userPubkey != userPubkey &&
-        const ['completed', 'cancelled', 'liquidated'].contains(o.status)
+        // v894: 'disputed' incluído — disputa encerrada é terminal e não pode
+        // ser tratada como ghost de double-accept.
+        const ['completed', 'cancelled', 'liquidated', 'disputed'].contains(o.status)
       ).toList();
       var removedTerminal = 0;
       for (final order in terminalGhosts) {
+        // v983 [CPU]: cache do canonico por ordem.
+        //
+        // O auditor mediu 40 consultas de `fetchOrderProviderPubkey` em 10
+        // min (cada uma abre 7 WebSockets). O canonico de uma ordem TERMINAL
+        // nao muda — cachear por 1 h elimina a repeticao.
+        final cacheKey = 'ghost|${order.id}';
+        final cacheAt = _canonicalCacheAt[cacheKey];
+        if (cacheAt != null &&
+            DateTime.now().difference(cacheAt) < const Duration(hours: 1)) {
+          final cached = _canonicalCache[cacheKey];
+          if (cached != null &&
+              cached.toLowerCase() != userPubkey.toLowerCase()) {
+            _orders.removeWhere((o) => o.id == order.id);
+            removedTerminal++;
+          }
+          continue;
+        }
+        // v983 [CPU]: marcar ANTES do await.
+        //
+        // O ghost-check roda dentro de um `.timeout(10s)` no chamador. Se o
+        // await estoura, o cache nunca era gravado e a MESMA ordem era
+        // consultada de novo no ciclo seguinte (medido: 3x em segundos).
+        // Marcando antes, o proximo ciclo ja pula.
+        _canonicalCacheAt[cacheKey] = DateTime.now();
         try {
           final canonical = await _nostrOrderService
               .fetchOrderProviderPubkey(order.id)
               .timeout(const Duration(seconds: 6), onTimeout: () => userPubkey);
+          if (canonical != null) {
+            _canonicalCache[cacheKey] = canonical;
+            if (_canonicalCache.length > 300) {
+              final k = _canonicalCache.keys.first;
+              _canonicalCache.remove(k);
+              _canonicalCacheAt.remove(k);
+            }
+          }
           if (canonical != null && canonical.toLowerCase() != userPubkey.toLowerCase()) {
             broLog('🧹 Ghost terminal removida (race perdida, canônico=${canonical.substring(0, 8)}): ${order.id.substring(0, 8)}');
             _orders.removeWhere((o) => o.id == order.id);
@@ -1104,30 +1953,39 @@ class OrderProvider with ChangeNotifier {
     // Executar em background sem bloquear a UI
     Future.microtask(() async {
       try {
-        // PERFORMANCE: Republicar e sincronizar EM PARALELO (n�?£o sequencial)
-        final privateKey = _nostrService.privateKey;
-        await Future.wait([
-          if (privateKey != null) republishLocalOrdersToNostr(),
-          syncOrdersFromNostr(),
-        ]);
+        // v951: NAO chamar republishLocalOrdersToNostr() em paralelo.
+        //
+        // `syncOrdersFromNostr` ja chama `_republishUnpublishedPendingOrders`,
+        // que faz o mesmo trabalho com o status ATUAL e exclui ordens
+        // encerradas. As duas rodando juntas publicavam a MESMA ordem 2x
+        // para os 5 relays (medido no aparelho: 10 publicacoes em 20s,
+        // todas duplicadas).
+        await syncOrdersFromNostr();
       } catch (e) {
       }
     });
   }
 
   // Limpar ordens ao fazer logout - SEGURAN�?�?�A CR�?TICA
-  void clearOrders() {
-    _orders = [];
-    _availableOrdersForProvider = [];  // Tamb�?©m limpar lista de dispon�?­veis
-    _currentOrder = null;
-    _currentUserPubkey = null;
-    _isProviderMode = false;  // Reset modo provedor
-    _isInitialized = false;
-    _immediateNotify();
-  }
-
   // Carregar ordens do SharedPreferences
+  /// v983 [B5]: quantas vezes o disco foi lido. O teste exige 1 por pubkey.
+  @visibleForTesting
+  int debugLoadSavedOrdersCount = 0;
+
+  /// v983 [B5]: atraso injetavel na leitura do disco (teste da janela).
+  @visibleForTesting
+  static Duration debugReadDelayForV983 = Duration.zero;
+
+  /// v989: recebe os IDs que cada sync de usuário vai buscar (teste do
+  /// primeiro sync do boot).
+  @visibleForTesting
+  static void Function(List<String> ids)? debugOnSyncOrderIdsForV989;
+
   Future<void> _loadSavedOrders() async {
+    debugLoadSavedOrdersCount++;
+    if (debugReadDelayForV983 > Duration.zero) {
+      await Future<void>.delayed(debugReadDelayForV983);
+    }
     // SEGURAN�?�?�A CR�?TICA: N�?£o carregar ordens de 'orders_anonymous'
     // Isso previne vazamento de ordens de outros usu�?¡rios para contas novas
     if (_currentUserPubkey == null || _currentUserPubkey!.isEmpty) {
@@ -1159,11 +2017,53 @@ class OrderProvider with ChangeNotifier {
         final List<dynamic> ordersList = json.decode(ordersJson);
         _orders = ordersList.map((data) {
           try {
-            return Order.fromJson(data);
+            final o = Order.fromJson(data, fromDisk: true);
+            // v983: ao carregar do disco, o `paymentProof` pode ter sido
+            // omitido (o disco nao guarda as copias do comprovante). Se o
+            // texto claro existe, usar como alias — a tela de detalhe do
+            // provedor le `metadata['paymentProof']` e ficaria sem imagem
+            // mesmo com o comprovante salvo.
+            final m = o.metadata;
+            if (m != null &&
+                (m['paymentProof'] == null ||
+                    (m['paymentProof'] as String).isEmpty)) {
+              final claro = m['proofImage'];
+              if (claro is String &&
+                  claro.isNotEmpty &&
+                  !claro.startsWith('[encrypted:')) {
+                final novo = Map<String, dynamic>.from(m);
+                novo['paymentProof'] = claro;
+                return o.copyWith(metadata: novo);
+              }
+            }
+            return o;
           } catch (e) {
             return null;
           }
         }).whereType<Order>().toList(); // Remove nulls
+
+        // v1000: ordem repetida no disco contava em dobro no saldo travado
+
+        final lidas = _orders.length;
+        _orders = _semOrdensRepetidas(_orders);
+        final repetidasRemovidas = lidas - _orders.length;
+        if (repetidasRemovidas > 0) {
+          broLog('v1000: $repetidasRemovidas ordem(ns) repetida(s) no disco '
+              'unificada(s)');
+        }
+
+        // v894: diagnóstico do disco. Sem isso não dá para saber se as
+        // ordens do provedor nunca foram salvas ou se foram salvas e o
+        // filtro as descarta.
+        final diskProv = <String, int>{};
+        for (final o in _orders) {
+          final p = (o.providerId == null || o.providerId!.isEmpty)
+              ? '(vazio)'
+              : o.providerId!.substring(0, 8);
+          diskProv[p] = (diskProv[p] ?? 0) + 1;
+        }
+        broLog('💾 [v894] disco: ${_orders.length} ordens carregadas. '
+            'providerId: $diskProv');
         
         // PROTE�?�?��?�?O: Cachear ordens salvas para proteger contra regress�?£o de status
         // Quando o relay n�?£o retorna o evento 'completed', o cache local preserva o status correto
@@ -1209,7 +2109,7 @@ class OrderProvider with ChangeNotifier {
         // CORRE�?�?��?�?O: Remover providerId falso (provider_test_001) de ordens
         // Este valor foi setado erroneamente por migra�?§�?£o antiga
         // O providerId correto ser�?¡ recuperado do Nostr durante o sync
-        bool needsMigration = false;
+        bool needsMigration = repetidasRemovidas > 0;
         for (int i = 0; i < _orders.length; i++) {
           final order = _orders[i];
           
@@ -1391,31 +2291,146 @@ class OrderProvider with ChangeNotifier {
   
   // Salvar ordens no SharedPreferences (SEMPRE salva)�?£o s�?³ em testMode)
   // SEGURAN�?�?�A: Agora s�?³ salva ordens do usu�?¡rio atual (igual _saveOnlyUserOrders)
+  /// v983 [PERF]: single-flight SEM atraso.
+  ///
+  /// ## O que o auditor provou no debounce de 8 s (3a rodada)
+  ///
+  /// - o aceite foi de 4,0 s para 12,0 s;
+  /// - `createOrder` grava antes e depois de publicar: 16 s ou mais;
+  /// - um save pedido durante outro em voo era DESCARTADO (`_savePending`
+  ///   marcado e nunca lido) — o estado novo não chegava ao disco;
+  /// - gatilhos a cada 5 s adiavam a primeira gravação para 23 s;
+  /// - não reduziu nada: 20,7 saves/10min contra 17,5 antes.
+  ///
+  /// ## Regra agora
+  ///
+  /// 1. `await _saveOrders()` = gravado. Sem timer, sem espera.
+  /// 2. Se já existe uma gravação em voo, esta chamada espera ela e
+  ///    pede MAIS UMA passada (com o estado atual). Quem fez `await` só
+  ///    volta quando o estado da sua chamada estiver no disco.
+  /// 3. Gravação com conteúdo IDÊNTICO ao último gravado é pulada.
+  ///    É isso que reduz o número de writes, sem atrasar nada.
+  bool _saveInFlight = false;
+  Completer<void>? _saveWaiter;
+
+  /// v983: último JSON gravado por pubkey (para pular gravação idêntica).
+  final Map<String, String> _lastSavedJson = {};
+
+  Future<void> _coalescedSave() async {
+    // v983: single-flight com "mais uma passada".
+    //
+    // Regra: quem chamou so volta quando o estado DA SUA CHAMADA estiver no
+    // disco. Se outra gravacao esta em voo, espera ela e roda mais uma
+    // (com o estado atual). Nunca descarta.
+    while (_saveInFlight) {
+      final waiter = _saveWaiter;
+      if (waiter == null) break;
+      await waiter.future;
+    }
+
+    _saveInFlight = true;
+    final completer = Completer<void>();
+    _saveWaiter = completer;
+    try {
+      await _saveOrdersNow();
+    } finally {
+      _saveInFlight = false;
+      _saveWaiter = null;
+      if (!completer.isCompleted) completer.complete();
+    }
+  }
+
+  /// v983: flush publico para o ciclo de vida do app (pausa/detach).
+  void flushSaveForLifecycle() {
+    unawaited(_flushSave());
+  }
+
+  /// v983 [F1]: grava AGORA. Mesmo caminho do `_coalescedSave` — antes
+  /// este método usava `if` em vez de `while` e `_saveWaiter ??=`, o que
+  /// permitia DUAS gravações ao mesmo tempo e completava o completer de
+  /// outra chamada antes da hora.
+  Future<void> _flushSave() => _coalescedSave();
+
   Future<void> _saveOrders() async {
-    // SEGURAN�?�?�A CR�?TICA: N�?£o salvar se n�?£o temos pubkey definida
-    // Isso previne salvar ordens de outros usu�?¡rios no storage 'orders_anonymous'
-    if (_currentUserPubkey == null || _currentUserPubkey!.isEmpty) {
+    await _coalescedSave();
+  }
+
+  Future<void> _saveOrdersNow() async {
+    // v983 [F1]: capturar pubkey E ordens de forma SINCRONA, antes de
+    // qualquer `await`.
+    //
+    // Antes `_currentUserPubkey!` era lido DEPOIS do await. Se o usuario
+    // trocasse (logout/login) no meio, o storage de B recebia as ordens de A.
+    final pubkey = _currentUserPubkey;
+    if (pubkey == null || pubkey.isEmpty) return;
+
+    // v983 [B5]: NAO gravar enquanto a leitura do disco daquela pubkey nao
+    // terminou.
+    //
+    // Sem esta trava, um save disparado no meio da carga (ex.: `_debouncedSave`
+    // de um sync que chegou antes) grava `_orders` ainda vazio por cima do
+    // disco com 56 ordens. A leitura termina depois e repoe em memoria, mas o
+    // disco ja perdeu o historico.
+    if (_discoCarregando && _bootLoadPubkey == pubkey) {
+      // v983 [R4]: ADIAR, nao descartar. O save roda quando a leitura
+      // terminar (ver `loadOrdersForUser`).
+      _saveAdiadoPelaLeitura = true;
+      broLog('v983 [R4]: save adiado - disco ainda carregando para '
+          '${pubkey.substring(0, 8)}');
       return;
     }
-    
+
+    final snapshot = List<Order>.from(_orders);
+
+    // v983 [R4]: a trava "nao gravar lista vazia" foi REMOVIDA.
+    //
+    // Ela bloqueava a remocao legitima da ultima ordem (rascunho, ordem
+    // fantasma): o disco ficava com a ordem e ela voltava no proximo boot.
+    // A janela que ela cobria (lista vazia no meio da leitura) ja e coberta
+    // pela trava acima, que agora ADIA em vez de descartar.
+
     try {
       // SEGURAN�?�?�A: Filtrar apenas ordens do usu�?¡rio atual antes de salvar
-      final userOrders = _orders.where((o) {
-        final isMine = o.userPubkey == _currentUserPubkey ||
-            o.providerId == _currentUserPubkey;
+      final userOrders = snapshot.where((o) {
+        final isMine = o.userPubkey == pubkey || o.providerId == pubkey;
         if (!isMine) return false;
-        // v348: Excluir ordens onde admin participou apenas como mediador
-        if (o.providerId == _currentUserPubkey && o.userPubkey != _currentUserPubkey) {
-          final meta = o.metadata;
-          if (meta != null && meta['disputeProviderPaidBy'] == 'admin') return false;
-        }
+        // v896 [CRITICO]: NAO excluir ordem reembolsada pelo admin.
+        //
+        // O v348 excluia daqui as ordens com `disputeProviderPaidBy: 'admin'`
+        // (admin reembolsou o provedor numa disputa). Efeito colateral: a
+        // ordem era apagada do DISCO e sumia do historico do provedor no
+        // proximo boot ? ele perdia o registro de uma ordem que pagou e foi
+
+        // entre o disco e a memoria).
+        //
+        // O motivo original do v348 era evitar que o provedor "ganhasse"
+        // duas vezes (reembolso + sats da ordem). Isso e tratado no calculo
+        // de saldo/ganhos, NAO no armazenamento do historico. Historico e
+        // registro, nao credito.
         return true;
       }).toList();
       
       final prefs = await SharedPreferences.getInstance();
-      final ordersJson = json.encode(userOrders.map((o) => o.toJson()).toList());
+      // v983 [PERF]: o corte das copias do comprovante e SO do disco.
+      // `toJson()` continua completo (as telas usam).
+      final ordersJson = json.encode(
+        userOrders.map((o) => o.toJsonParaDisco()).toList(),
+      );
+
+      // v983 [PERF]: pular gravacao IDENTICA. E isto que reduz o numero de
+      // writes, sem atrasar nada (o debounce de 8 s atrasava o aceite).
+      if (_lastSavedJson[pubkey] == ordersJson) {
+        return;
+      }
+
       // v578: write encrypted-at-rest via OrdersStorage.
-      await OrdersStorage.write(prefs, _currentUserPubkey!, ordersJson);
+      // v983 [F1]: so marcar como gravado se o write deu certo. Antes o app
+      // marcava mesmo quando a gravacao falhava, e o proximo save identico
+      // era pulado - o estado novo nunca chegava ao disco.
+      final ok = await OrdersStorage.write(prefs, pubkey, ordersJson);
+      if (ok) {
+        _lastSavedJson[pubkey] = ordersJson;
+      }
       
       // Log de cada ordem salva
       for (var order in userOrders) {
@@ -1427,37 +2442,8 @@ class OrderProvider with ChangeNotifier {
   /// SEGURAN�?�?�A: Salvar APENAS ordens do usu�?¡rio atual no SharedPreferences
   /// Ordens de outros usu�?¡rios (visualizadas no modo provedor) ficam apenas em mem�?³ria
   Future<void> _saveOnlyUserOrders() async {
-    // SEGURAN�?�?�A CR�?TICA: N�?£o salvar se n�?£o temos pubkey definida
-    // Isso previne que ordens de outros usu�?¡rios sejam salvas em 'orders_anonymous'
-    if (_currentUserPubkey == null || _currentUserPubkey!.isEmpty) {
-      return;
-    }
-    
-    try {
-      // Filtrar apenas ordens do usuario atual
-      // v348: Excluir ordens onde admin participou apenas como mediador
-      final userOrders = _orders.where((o) {
-        final isMine = o.userPubkey == _currentUserPubkey ||
-            o.providerId == _currentUserPubkey;
-        if (!isMine) return false;
-        if (o.providerId == _currentUserPubkey && o.userPubkey != _currentUserPubkey) {
-          final meta = o.metadata;
-          if (meta != null && meta['disputeProviderPaidBy'] == 'admin') return false;
-        }
-        return true;
-      }).toList();
-      
-      final prefs = await SharedPreferences.getInstance();
-      final ordersJson = json.encode(userOrders.map((o) => o.toJson()).toList());
-      // v578: write encrypted-at-rest via OrdersStorage.
-      await OrdersStorage.write(prefs, _currentUserPubkey!, ordersJson);
-      
-      // PROTE�?�?��?�?O: Atualizar cache local para proteger contra regress�?£o de status
-      for (final order in userOrders) {
-        _savedOrdersCache[order.id] = order;
-      }
-    } catch (e) {
-    }
+    // v983 [PERF]: mesmo coalesce do _saveOrders (ver _coalescedSave).
+    await _coalescedSave();
   }
 
   /// Corrigir status de uma ordem manualmente
@@ -1653,6 +2639,7 @@ class OrderProvider with ChangeNotifier {
           'coordinatorPubkey': coordinator['pubkey'] ?? '',
           'coordinatorName': coordinator['name'] ?? 'Bro original',
         },
+        localCoordinatorPubkey: coordinator['pubkey'],
       );
       
       // v493: PUBLICAR NO NOSTR com flag de cancelamento.
@@ -1672,8 +2659,20 @@ class OrderProvider with ChangeNotifier {
       await _saveOrders();
       _immediateNotify();
 
-      // Tentar publicar no Nostr com timeout curto (10s). Se falhar, a ordem
-      // permanece localmente com eventId null e o background republish cuida.
+      // v983 [P4]: publicar UMA vez e considerar OK no primeiro relay.
+      //
+
+      //
+      // O evento chegou no apexcord em 0,17 s. O app esperou os 5 relays
+      // (nos.lol morto) e desistiu aos 10 s -> marcou `eventId = null` ->
+      // o republicador e o retry publicaram AO MESMO TEMPO. Resultado: a
+      // mesma ordem publicada 5x em 25 s, e as 21:01:26 um `pending`
+      // republicado DEPOIS do `payment_received` das 21:01:24 (regressao de
+      // status nos relays).
+      //
+      // Agora: `publishOrder` devolve no primeiro OK. O retry em background
+      // saiu ? quem cuida de ordem sem eventId e o republicador, que publica
+      // o status ATUAL (nunca um snapshot velho).
       try {
         await _publishOrderToNostr(order).timeout(const Duration(seconds: 10));
         final idx = _orders.indexWhere((o) => o.id == orderId);
@@ -1684,17 +2683,9 @@ class OrderProvider with ChangeNotifier {
           broLog('[createOrder] Ordem ${orderId.substring(0, 8)} publicada localmente, aguardando republish no proximo sync');
         }
       } catch (e) {
+        // v983 [P4]: SEM retry aqui. O republicador publica o status ATUAL;
+        // um retry com o snapshot desta funcao podia regredir o status.
         broLog('[createOrder] Publish Nostr falhou (ordem mantida localmente, sera republicada): $e');
-        // Tentar uma 2a vez em background sem bloquear o usuario
-        unawaited(Future.delayed(const Duration(seconds: 3), () async {
-          try {
-            await _publishOrderToNostr(order).timeout(const Duration(seconds: 10));
-            broLog('[createOrder] retry background OK para ${orderId.substring(0, 8)}');
-            _throttledNotify();
-          } catch (_) {
-            // republishLocalOrdersToNostr cuida no proximo sync
-          }
-        }));
       }
 
       _currentOrder = _orders.firstWhere((o) => o.id == orderId);
@@ -1849,6 +2840,12 @@ class OrderProvider with ChangeNotifier {
           broLog('syncAllPending: timeout aguardando sync atual');
         }
       }
+      // v983 [F5]: o gatilho NAO pode ser descartado.
+      //
+      // Antes, push/RT que chegava durante um sync do provedor caia aqui e
+      // sumia: a ordem nova so aparecia no poll seguinte (45 s). Agora fica
+      // marcado e roda UMA vez quando o sync atual terminar.
+      _agendarGatilhoDoProvedor();
       return;
     }
     
@@ -1916,7 +2913,27 @@ class OrderProvider with ChangeNotifier {
       // (dezenas de fetchOrderFromNostr p/ ordens antigas), (b) evita PERDER o
       // histórico quando o relay já podou o evento original, (c) mantém ordens
       // NOVAS/ativas sendo buscadas normalmente (nada se perde).
-      const terminalForSkip = ['completed', 'cancelled', 'liquidated'];
+      //
+      // v909 [CRÍTICO]: o skip criava um CICLO VICIOSO.
+      //
+      // Medido no aparelho (v909, modo Bro ativo):
+
+
+      //   [v892] histórico do provedor: 1 na lista
+      //
+      // O skip tinha 3 IDs mas só 1 estava em memória. As outras 2 tinham sido
+      // apagadas do disco pelo ghost-check numa sessão anterior. Como o relay
+      // só devolve essas ordens pelo passo 3 (`#d`), e o passo 3 é exatamente
+      // o que o skip bloqueia, elas NUNCA voltavam.
+      //
+      // A premissa do vSEC-fix era "ordem terminal local é fonte de verdade".
+      // Isso só vale se a ordem ESTIVER local. Um ID no skip que não está em
+      // `_orders` não é fonte de verdade nenhuma — é um buraco.
+      //
+      // Correção: o skip só inclui ordens que existem em `_orders`. Ordens
+      // ausentes voltam a ser buscadas. A economia de rede é preservada
+      // (ordens presentes não são re-buscadas) e o buraco fecha.
+      const terminalForSkip = ['completed', 'cancelled', 'liquidated', 'disputed'];
       final terminalCachedIds = _orders
           .where((o) => o.providerId == _currentUserPubkey && terminalForSkip.contains(o.status))
           .map((o) => o.id)
@@ -1927,34 +2944,61 @@ class OrderProvider with ChangeNotifier {
       // aplicamos o merge ADITIVO na lista visível (ordem que só o relay viu
       // entra na tela na hora, não no próximo poll) e notificamos a UI.
       void onR5bBackgroundReconcile() {
-        if (_isSyncingProvider) {
-          // R5c: sync em andamento — marcar para re-aplicar o merge no fim do
-          // sync (o próprio sync vai reconciliar, mas garantimos aditividade).
-          _pendingR5cReconcile = true;
-          broLog('⏱️ R5b: reconcile em background adiado (sync em andamento)');
-          return;
-        }
+        // v932 [CRITICO]: o reconcile em background chega DEPOIS do sync
+        // terminar (medido: 43s). Antes, se _isSyncingProvider ainda fosse
+        // true, o merge era adiado para _pendingR5cReconcile ? mas esse flag
+        // so e consumido DENTRO do sync, que ja tinha passado. Resultado: as
+        // 9 ordens do historico do provedor eram buscadas e JOGADAS FORA.
+        //
+        // Agora o merge e aplicado SEMPRE. _applyR5cReconcileMerge e aditivo
+        // (nunca remove), entao rodar durante o sync e seguro.
         _applyR5cReconcileMerge();
-        broLog('⏱️ R5b: reconcile em background concluído — notificando UI');
+        broLog('\u23F1\uFE0F R5b: reconcile em background aplicado '
+            '(${_nostrOrderService.lastRelayReconcileResult?.length ?? 0} ordens do relay) '
+            '\u2014 notificando UI');
         notifyListeners();
       }
 
+      // v983 [F4]: o HISTORICO DO PROVEDOR nao segura mais a lista de
+      // Disponiveis.
+      //
+      // Medido: `fetchProviderOrders` levava 38-50 s (relay fallback) e a
+      // lista de Disponiveis so era publicada depois dele, porque as tres
+
+      // Disponiveis e a rodinha girava enquanto outro provedor pegava a
+      // ordem.
+      //
+      // Agora o historico do provedor comeca junto, mas e aguardado DEPOIS
+      // de a lista de Disponiveis ja estar na tela.
+      final providerOrdersFuture = safeFetch(
+          () {
+            final override = providerHistoryOverrideForV983;
+            if (override != null) return override();
+            return _currentUserPubkey != null
+                ? _nostrOrderService.fetchProviderOrders(_currentUserPubkey!,
+                    skipOrderIds: terminalCachedIds,
+                    onBackgroundReconcile: onR5bBackgroundReconcile)
+                : Future.value(<Order>[]);
+          },
+          'fetchProviderOrders');
+
       final results = await Future.wait([
-        safeFetch(() => _nostrOrderService.fetchPendingOrders(onBackgroundReconcile: onR5bBackgroundReconcile), 'fetchPendingOrders'),
+        safeFetch(() {
+          final override = pendingOrdersOverrideForV983;
+          if (override != null) return override();
+          return _nostrOrderService.fetchPendingOrders(
+              onBackgroundReconcile: onR5bBackgroundReconcile);
+        }, 'fetchPendingOrders'),
         if (hasActiveUserOrders)
-          safeFetch(() => _currentUserPubkey != null 
+          safeFetch(() => _currentUserPubkey != null
               ? _nostrOrderService.fetchUserOrders(_currentUserPubkey!)
               : Future.value(<Order>[]), 'fetchUserOrders')
         else
           Future.value(<Order>[]),
-        safeFetch(() => _currentUserPubkey != null
-            ? _nostrOrderService.fetchProviderOrders(_currentUserPubkey!, skipOrderIds: terminalCachedIds, onBackgroundReconcile: onR5bBackgroundReconcile)
-            : Future.value(<Order>[]), 'fetchProviderOrders'),
       ]);
-      
+
       final allPendingOrders = results[0];
       final userOrders = results[1];
-      final providerOrders = results[2];
 
       // v697: NÃO oferecer ordem que JÁ tem aceite — era a fábrica de corridas.
       // O evento da ordem (30078) só o CRIADOR pode atualizar p/ 'accepted';
@@ -1964,24 +3008,42 @@ class OrderProvider with ChangeNotifier {
       // (não esconder ordens por timeout).
       final acceptedElsewhere = <String>{};
       final pendingIds = allPendingOrders.where((o) => o.amount > 0).map((o) => o.id).toList();
-      for (int i = 0; i < pendingIds.length; i += 5) {
-        final batch = pendingIds.skip(i).take(5).toList();
-        final acceptsBatch = await Future.wait(batch.map((id) =>
-          _nostrOrderService.fetchAllAcceptsForOrder(id)
-              .timeout(const Duration(seconds: 4), onTimeout: () => <String>[])
-              .catchError((_) => <String>[])));
-        for (int j = 0; j < batch.length; j++) {
-          if (acceptsBatch[j].isNotEmpty) acceptedElsewhere.add(batch[j]);
+      // v983 [P2]: UMA consulta por relay com todos os #d de uma vez.
+      //
+      // Antes: lotes de 5 em sequencia, cada um com 7 relays x 8 s. Com 16
+      // ordens isso somava dezenas de segundos e a lista de Disponiveis so
+
+      //
+      // Falha/timeout = fail-open do v697: ordem sem aceite conhecido
+      // continua sendo oferecida (nao escondemos ordem por erro de rede).
+      if (pendingIds.isNotEmpty) {
+        try {
+          final acceptsByOrder = await _nostrOrderService
+              .fetchAcceptsForOrders(pendingIds)
+              .timeout(const Duration(seconds: 10),
+                  onTimeout: () => <String, List<String>>{});
+          for (final entry in acceptsByOrder.entries) {
+            if (entry.value.isNotEmpty) acceptedElsewhere.add(entry.key);
+          }
+        } catch (e) {
+          broLog('v983: checagem de aceites em lote falhou (fail-open): $e');
         }
       }
       if (acceptedElsewhere.isNotEmpty) {
         broLog('v697: ${acceptedElsewhere.length} ordem(ns) já com aceite — fora das Disponíveis');
       }
       
-      broLog('ðŸ�?��?? syncProvider: pending=${allPendingOrders.length}, user=${userOrders.length}, provider=${providerOrders.length}');
       
       // PROTE�?�?��?�?O: Se TODAS as buscas retornaram vazio, provavelmente houve timeout/erro
       // N�?£o limpar a lista anterior para n�?£o perder dados
+      // v983 [F4]: se as duas buscas rapidas vieram vazias, esperar o
+      // historico antes de decidir - senao a protecao "nao limpar a lista"
+      // dispararia com o historico ainda em voo.
+      var providerOrders = const <Order>[];
+      if (allPendingOrders.isEmpty && userOrders.isEmpty) {
+        providerOrders = await providerOrdersFuture;
+      }
+
       if (allPendingOrders.isEmpty && userOrders.isEmpty && providerOrders.isEmpty) {
         broLog('âš ï¸ syncProvider: TODAS as buscas retornaram vazio - mantendo dados anteriores');
         // v794: lista mantida nao pode conter zumbis - filtrar blocklist +
@@ -2120,6 +3182,28 @@ class OrderProvider with ChangeNotifier {
       
       broLog('ðŸ�?��?? syncProvider: $addedToAvailable dispon�?­veis, $updated atualizadas, _orders total=${_orders.length}');
       
+      broLog('syncProvider: pending=${allPendingOrders.length}, '
+          'user=${userOrders.length}, provider=${providerOrders.length}');
+
+      // v983 [F4]: publicar a lista AGORA. Antes, o unico notifyListeners
+      // do sync vinha no fim, depois do historico do provedor - a tela de
+      // Disponiveis ficava com a rodinha girando por dezenas de segundos
+      // mesmo com a lista pronta em memoria.
+      notifyListeners();
+
+      // v983 [F4]: Disponiveis ja estao na tela. So agora esperamos o
+      // historico do provedor.
+      if (providerOrders.isEmpty) {
+        providerOrders = await _aguardarHistoricoDoProvedor(
+          () => providerOrdersFuture,
+          publicarDisponiveis: () {},
+        );
+        if (providerOrders.isNotEmpty) marcarHistoricoDoProvedorAtualizado();
+      } else {
+        _providerHistoryLoadedThisSession = true;
+        marcarHistoricoDoProvedorAtualizado();
+      }
+
       // Processar ordens do pr�?³prio usu�?¡rio (j�?¡ buscadas em paralelo)
       int addedFromUser = 0;
       int addedFromProviderHistory = 0;
@@ -2138,7 +3222,9 @@ class OrderProvider with ChangeNotifier {
       
       for (var provOrder in providerOrders) {
         // SEGURANCA: Ignorar ordens proprias (nao sou meu proprio Bro)
-        if (provOrder.userPubkey == _currentUserPubkey) continue;
+        if (provOrder.userPubkey == _currentUserPubkey) {
+          continue;
+        }
         final existingIndex = _orders.indexWhere((o) => o.id == provOrder.id);
         if (existingIndex == -1 && provOrder.amount > 0) {
           // Nova ordem do hist�?³rico - adicionar
@@ -2168,6 +3254,7 @@ class OrderProvider with ChangeNotifier {
           _orders.add(provOrder);
           addedFromProviderHistory++;
         } else if (existingIndex != -1) {
+          _completarComOHistorico(existingIndex, provOrder);
           // Ordem j�?¡ existe - atualizar se status do Nostr �?© mais avan�?§ado
           var existing = _orders[existingIndex];
 
@@ -2211,6 +3298,11 @@ class OrderProvider with ChangeNotifier {
           // re-nulificarem o providerId a partir da refer�?ªncia antiga.
           if (_currentUserPubkey != null &&
               existing.userPubkey != _currentUserPubkey &&
+              // FIX 14/dez (DIV-8): exigir userPubkey NÃO-VAZIO. O snapshot da
+              // API trazia userPubkey='' e este guard passava ('' != npub),
+              // carimbando a npub da COMPRADORA como providerId — a ordem virava
+
+              (existing.userPubkey?.isNotEmpty ?? false) &&
               existing.providerId != _currentUserPubkey) {
             // v631: fetchProviderOrders SÓ retorna ordens com bro_accept MEU →
             // EU sou o provedor. Corrige providerId null OU errado (== userPubkey
@@ -2296,15 +3388,30 @@ class OrderProvider with ChangeNotifier {
 
             final existing = _orders[existingIndex];
 
+            // v1010 (D3): com candidatos por remetente, o código do comprador
+            // conhecido é preferido mesmo que um estranho tenha publicado depois.
+            final escolhido = NostrOrderService.escolherCodigoDoComprador(
+                update, existing.userPubkey);
+            final blobDoCodigo = escolhido?.blob ?? billCodeNip44;
+            final remetenteDoCodigo = escolhido?.sender ?? billCodeSenderPubkey;
+            final escolhidoEhDoComprador = escolhido != null &&
+                (existing.userPubkey ?? '').isNotEmpty &&
+                escolhido.sender == existing.userPubkey!.toLowerCase();
+
             // v438: Decrypt billCode_nip44 if present (provider side)
-            if (billCodeNip44 != null && billCodeNip44.isNotEmpty && privateKey != null) {
-              final senderPub = billCodeSenderPubkey ?? existing.userPubkey;
+            if (blobDoCodigo != null && blobDoCodigo.isNotEmpty && privateKey != null &&
+                !escolhidoEhDoComprador &&
+                codigoDeOutraPessoa(existing, remetenteDoCodigo, _currentUserPubkey)) {
+              // v1004: só o comprador manda o código da conta.
+              broLog('🛡️ v1004: código de ${remetenteDoCodigo!.substring(0, 8)} ignorado em ${orderId.substring(0, 8)} — não é o comprador');
+            } else if (blobDoCodigo != null && blobDoCodigo.isNotEmpty && privateKey != null) {
+              final senderPub = remetenteDoCodigo ?? existing.userPubkey;
               if (senderPub != null && senderPub.isNotEmpty) {
                 try {
-                  final decryptedBillCode = _nostrOrderService.decryptNip44(billCodeNip44, privateKey, senderPub);
+                  final decryptedBillCode = _nostrOrderService.decryptNip44(blobDoCodigo, privateKey, senderPub);
                   final meta = Map<String, dynamic>.from(existing.metadata ?? {});
-                  meta['billCode_nip44'] = billCodeNip44;
-                  meta['billCode_senderPubkey'] = billCodeSenderPubkey;
+                  meta['billCode_nip44'] = blobDoCodigo;
+                  meta['billCode_senderPubkey'] = remetenteDoCodigo;
                   _orders[existingIndex] = _orders[existingIndex].copyWith(
                     billCode: decryptedBillCode,
                     metadata: meta,
@@ -2364,6 +3471,13 @@ class OrderProvider with ChangeNotifier {
       } catch (e) {
         broLog('v259: AUTO-REPAIR exception no provider sync: \$e');
       }
+
+      // v1000: o AUTO-REPAIR acima republica só o STATUS. O comprovante que
+      // sumiu dos relays volta por aqui (ver _reenviarComprovantesSumidos).
+      // Sem await: o sync do provedor é o caminho da corrida de aceite.
+      unawaited(_reenviarComprovantesSumidos().catchError((Object e) {
+        broLog('⚠️ v1000: reenvio de comprovante falhou [provider sync]: $e');
+      }));
       
       // v257/v259: Corrigir ordens com userPubkey corrompido (com timeout)
       try {
@@ -2404,19 +3518,26 @@ class OrderProvider with ChangeNotifier {
       _debouncedSave();
       _lastProviderSyncTime = DateTime.now();
       _immediateNotify(); // v269: provider sync sempre notifica imediatamente
-      // R5c: reconcile em background pode ter chegado durante o sync —
-      // re-aplicar o merge agora que o guard liberou (o callback cedo saiu).
-      if (_pendingR5cReconcile) {
-        _pendingR5cReconcile = false;
-        _applyR5cReconcileMerge();
-        _immediateNotify(); // R5c: merge pós-sync precisa notificar também
-      }
+      // v934: o bloco de _pendingR5cReconcile foi REMOVIDO.
+      //
+      // Ele existia para re-aplicar o merge quando o reconcile chegasse
+      // durante o sync. Mas o reconcile chega 40-50s DEPOIS do sync terminar,
+      // entao o flag nunca era setado a tempo e o merge era perdido. Agora
+      // onR5bBackgroundReconcile aplica direto (o merge e aditivo e
+      // deduplicado por id, seguro durante o sync). O flag ficou orfao.
     } catch (e) {
     } finally {
       _isSyncingProvider = false;
       _syncProviderStartedAt = null; // v259: clear stale tracker
       _providerSyncCompleter?.complete();
       _providerSyncCompleter = null;
+    }
+
+    // v983 [F5]: re-executar o gatilho engolido durante o sync atual (uma vez
+    // so - o re-run limpa a flag antes de rodar, entao nao vira laco).
+    if (_consumirGatilhoDoProvedor()) {
+      broLog('v983 [F5]: re-executando sync do provedor agendado');
+      unawaited(syncAllPendingOrdersFromNostr(force: true));
     }
   }
 
@@ -2430,7 +3551,7 @@ class OrderProvider with ChangeNotifier {
       final orderData = await _apiService.getOrder(orderId);
       
       if (orderData != null) {
-        final order = Order.fromJson(orderData);
+        var order = Order.fromJson(orderData);
         
         // SEGURAN�?�?�A: S�?³ inserir se for ordem do usu�?¡rio atual ou modo provedor ativo
         final isUserOrder = order.userPubkey == _currentUserPubkey;
@@ -2443,6 +3564,8 @@ class OrderProvider with ChangeNotifier {
         // Atualizar na lista
         final index = _orders.indexWhere((o) => o.id == orderId);
         if (index != -1) {
+          order = order.retainingLocalReceiptOf(_orders[index], _currentUserPubkey);
+          order = order.retainingLocalCoordinator([_orders[index]], _currentUserPubkey);
           _orders[index] = order;
         } else {
           _orders.insert(0, order);
@@ -2524,6 +3647,32 @@ class OrderProvider with ChangeNotifier {
     });
   }
 
+  /// v1003: ordem -> desde quando a verificação de aceites (v679) vem vazia
+  /// e quando foi a última tentativa.
+  final Map<String, ({DateTime desde, DateTime ultima})> _aceitesVazios = {};
+
+  bool _verificacaoDeAceitesEmPausa(Order order, DateTime agora) {
+    final vazio = _aceitesVazios[order.id];
+    if (vazio == null) return false;
+    // Ordem nova: o aceite pode só não ter propagado ainda. Nunca espera.
+    if (agora.difference(order.createdAt) < const Duration(hours: 24)) {
+      return false;
+    }
+    if (agora.difference(vazio.desde) < const Duration(minutes: 30)) {
+      return false;
+    }
+    return agora.difference(vazio.ultima) < const Duration(minutes: 30);
+  }
+
+  @visibleForTesting
+  Future<void> debugEnviarBillCodeCifradoForV1003() =>
+      _sendEncryptedBillCodeForAcceptedOrders();
+
+  @visibleForTesting
+  void debugAceitesVaziosForV1003(String orderId,
+          {required DateTime desde, required DateTime ultima}) =>
+      _aceitesVazios[orderId] = (desde: desde, ultima: ultima);
+
   /// v438: Send NIP-44 encrypted billCode to provider after order is accepted.
   /// Buyer-side: for each accepted order with a known providerId that hasn't
   /// had its encrypted billCode sent yet, publish a kind 30080 event with
@@ -2545,7 +3694,12 @@ class OrderProvider with ChangeNotifier {
       if (o.userPubkey != _currentUserPubkey) return false;
       if (o.billCode.isEmpty || o.billCode == '[encrypted]') return false;
       if (o.providerId == null || o.providerId!.isEmpty) return false;
-      if (o.providerId == _currentUserPubkey) return false; // not self-orders
+      if (o.providerId == _currentUserPubkey) {
+        // FIX 14/dez (#6): antes era silencioso. Sem este log era impossível
+
+        broLog('⚠️ ${o.id.substring(0, 8)}: providerId == eu (auto-atribuição inválida) — billcode NÃO enviado');
+        return false;
+      }
       // v798: trava de ouro — complete/prova do canônico já chegou; nunca
       // mais re-enviar o billCode (nem no retry de 6h da v607).
       if (o.metadata?['billcode_locked'] == true) return false;
@@ -2565,6 +3719,12 @@ class OrderProvider with ChangeNotifier {
 
     for (final order in candidates) {
       try {
+        // v1003: ordem com mais de 24 h cujos aceites sumiram dos relays há
+        // 30 min ou mais (zumbi: aceite expirado, sem comprovante) é checada
+
+
+        // então. O fail-closed não muda: sem aceite, nada é revelado.
+        if (_verificacaoDeAceitesEmPausa(order, DateTime.now())) continue;
         // v541: ANTI-RACE DEFINITIVO. Antes de revelar o billCode para o
         // provedor, varremos TODOS os relays buscando bro_accept events
         // para esta ordem. Se houver mais de um, o vencedor e o primeiro
@@ -2582,9 +3742,14 @@ class OrderProvider with ChangeNotifier {
         // Caso real 28/out (ordem e32e493e): falha aberta → billCode foi pro
         // provedor que PERDEU a corrida, que pagou o boleto com dinheiro real.
         if (allAccepts.isEmpty) {
+          final agoraVazio = DateTime.now();
+          final antes = _aceitesVazios[order.id];
+          _aceitesVazios[order.id] =
+              (desde: antes?.desde ?? agoraVazio, ultima: agoraVazio);
           broLog('🛡️ v679: ${order.id.substring(0, 8)} — verificação de aceites vazia/timeout. NÃO revelando billCode neste ciclo (fail-closed).');
           continue;
         }
+        _aceitesVazios.remove(order.id);
         if (!allAccepts.contains(order.providerId)) {
           broLog('🛡️ v679: ${order.id.substring(0, 8)} — providerId local NÃO consta nos aceites da rede. NÃO revelando (fail-closed).');
           continue;
@@ -2623,10 +3788,24 @@ class OrderProvider with ChangeNotifier {
         // v805 (meio-termo): o quórum de ≥2 relays vale SEMPRE — o watchtower
         // só pula as janelas de TEMPO (90s/30s), nunca substitui a prova dos
         // relays. Filosofia intacta: relays são a verdade, servidor é cache.
+        //
+        // FIX 14/dez (DIV-5): exceção para relay rate-limited. O damus aplica
+        // 1 MB/min por IP e derruba a cobertura para 1 — o billcode ficava
+
+        // watchtower CONFIRMA o canônico (visão acumulada de todos os relays),
+        // 1 relay já é prova suficiente. coverage 0 continua bloqueando:
+        // sem NENHUMA resposta não há prova alguma.
         final coverage = _nostrOrderService.lastAcceptsRelayCoverage;
-        if (coverage < 2) {
-          broLog('🛡️ v712: ${order.id.substring(0, 8)} — só $coverage relay(s) responderam. Adiando (fail-closed).');
+        if (coverage < 1) {
+          broLog('🛡️ v712: ${order.id.substring(0, 8)} — nenhum relay respondeu. Adiando (fail-closed).');
           continue;
+        }
+        if (coverage < 2 && !watchtowerShortcut) {
+          broLog('🛡️ v712: ${order.id.substring(0, 8)} — só $coverage relay(s) responderam e o watchtower não confirmou. Adiando (fail-closed).');
+          continue;
+        }
+        if (coverage < 2 && watchtowerShortcut) {
+          broLog('⚡ v712: ${order.id.substring(0, 8)} — só $coverage relay(s), mas o watchtower confirma o canônico. Prosseguindo.');
         }
         if (!watchtowerShortcut) {
         // v702: O canônico SEMPRE manda — mesmo com UM aceite visível. O bug:
@@ -2787,10 +3966,80 @@ class OrderProvider with ChangeNotifier {
   final Map<String, DateTime> _completionRepublishThrottle = {};
   static const int _terminalRepublishCooldownMinutes = 1;
 
+  /// v960: `true` quando republicar `disputed` traria de volta uma disputa
+  /// que ja foi resolvida.
+  ///
+
+  /// publicava `-> disputed` e logo depois `-> cancelled`. O evento
+  /// 'disputed' velho voltava do relay, o guard v811 trocava para
+  /// 'cancelled' localmente, e o republish publicava 'disputed' DE NOVO.
+  /// Resultado: a ordem aparecia como disputa ABERTA no painel do admin
+  /// e o agente de disputas do servidor a analisava como aberta.
+  static bool _blocksDisputedRepublish(Order order, String newStatus) {
+    if (newStatus != 'disputed') return false;
+    return order.metadata?['disputeResolvedAt'] != null ||
+        order.metadata?['wasDisputed'] == true;
+  }
+
+  @visibleForTesting
+  bool debugBlocksDisputedRepublishForV960(Order order, String newStatus) =>
+      _blocksDisputedRepublish(order, newStatus);
+
+  /// v999: troca de providerId vinda de update do Nostr só com AUTORIDADE.
+  ///
+  /// É a regra do v812 com duas correções:
+  /// - status terminal SOZINHO deixa de ser autoridade. O app de um provedor
+
+
+
+  ///   "terminal" existia para a resolução de disputa, que é publicada pelo
+  ///   mediador e continua autorizada.
+  /// - "tem comprovante" passa a exigir que o NOVO provedor seja o AUTOR do
+  ///   comprovante. O acumulador do fetch cola o comprovante do canônico no
+  ///   update mais novo, que pode ser do perdedor.
+  ///
+  /// Continua igual: primeiro preenchimento (v815b), trava de ouro (v798),
+  /// autor = comprador, autor = provedor atual, e quem provou o pagamento
+
+  @visibleForTesting
+  static bool trocaDeProvedorAutorizada(Order existing, Map<String, dynamic> update) {
+    final novo = update['providerId'] as String?;
+    if (novo == null || novo.isEmpty || novo == existing.providerId) return false;
+    if (existing.metadata?['billcode_locked'] == true) return false;
+    final atual = existing.providerId;
+    if (atual == null || atual.isEmpty) return true;
+    final autor = update['eventAuthorPubkey'] as String?;
+    if (autor != null && autor.isNotEmpty) {
+      if (autor == existing.userPubkey || autor == atual) return true;
+      if (AppConfig.adminPubkey.isNotEmpty && autor == AppConfig.adminPubkey) {
+        return true;
+      }
+    }
+    final temProva = update['proofImage'] != null || update['proofImage_nip44'] != null;
+    if (!temProva) return false;
+    final autorDaProva = update['proofAuthorPubkey'] as String? ?? autor;
+    return autorDaProva == novo;
+  }
+
   Future<void> _republishOrderEventWithTerminalStatus(Order order, String newStatus) async {
     // So re-publicar para status terminal-ish
     const terminalStatuses = ['accepted', 'awaiting_confirmation', 'completed', 'cancelled', 'liquidated', 'disputed'];
     if (!terminalStatuses.contains(newStatus)) return;
+
+    // v960 [CRITICO]: NUNCA republicar 'disputed' quando a ordem JA tem
+    // resolucao de disputa.
+    //
+
+    // publicava `-> disputed` e logo depois `-> cancelled`. O evento
+    // 'disputed' velho voltava do relay, o guard v811 trocava para
+    // 'cancelled' localmente, e o republish publicava 'disputed' DE NOVO.
+    // Resultado: a ordem aparecia como disputa ABERTA no painel do admin
+    // e o agente de disputas do servidor a analisava como aberta.
+    if (_blocksDisputedRepublish(order, newStatus)) {
+      broLog('[v960] republish disputed BLOQUEADO para '
+          '${order.id.substring(0, 8)} — ordem ja resolvida');
+      return;
+    }
     
     // So re-publicar se EU sou o dono da ordem
     if (order.userPubkey != _currentUserPubkey) return;
@@ -2847,7 +4096,7 @@ class OrderProvider with ChangeNotifier {
       broLog('v259: updateOrderStatusLocalOnly: $orderId -> $status (SEM publicar no Nostr)');
       
       // v437: Adicionar à blocklist para impedir que apareça como disponível
-      const terminalStatuses = ['cancelled', 'completed', 'liquidated'];
+      const terminalStatuses = ['cancelled', 'completed', 'liquidated', 'disputed'];
       if (terminalStatuses.contains(status)) {
         _nostrOrderService.addToBlocklistPublic({orderId});
       }
@@ -2917,6 +4166,7 @@ class OrderProvider with ChangeNotifier {
             newStatus: status,
             providerId: orderForUpdate.providerId,
             orderUserPubkey: orderForUpdate.userPubkey,
+            paymentProof: atestadoParaRepublicar(orderForUpdate, _currentUserPubkey), // v1004
           );
           if (success) {
             // v261: Re-publicar o evento 30078 com status terminal para remover da marketplace
@@ -3038,8 +4288,11 @@ class OrderProvider with ChangeNotifier {
       if (privateKey != null && privateKey.isNotEmpty) {
         // v823a: sem preimage novo, preservar o do metadata — republicações
         // NUNCA podem apagar o atestado do relay (clobber c2ee78f3, 19/11).
+        // v1004: idem para o recibo do provedor (v823b).
         final effectiveProof = paymentProof ??
-            existingForUpdate?.metadata?['paymentPreimage'] as String?;
+            (existingForUpdate == null
+                ? null
+                : atestadoParaRepublicar(existingForUpdate, _currentUserPubkey));
         nostrSuccess = await _nostrOrderService.updateOrderStatus(
           privateKey: privateKey,
           orderId: orderId,
@@ -3118,6 +4371,10 @@ class OrderProvider with ChangeNotifier {
   /// Provedor aceita uma ordem - publica aceita�?§�?£o no Nostr e atualiza localmente
   Future<bool> acceptOrderAsProvider(String orderId) async {
     broLog('ðŸ�?�µ [acceptOrderAsProvider] INICIADO para $orderId');
+    // v983 [P3]: horario do TOQUE. E ele que vai no `created_at` do aceite -
+    // o vencedor canonico e o menor `acceptedAt`, entao quem tocou primeiro
+    // tem que ganhar mesmo que o evento chegue ao relay segundos depois.
+    final tapAt = DateTime.now();
     _isLoading = true;
     _error = null;
     _lastAcceptWasRaceLost = false; // v655: reset — só vira true se perder a corrida
@@ -3194,6 +4451,13 @@ class OrderProvider with ChangeNotifier {
         return false;
       }
 
+      // v1003: ordem da lista rápida do watchtower chega sem comprador (o
+      // backend o omite da lista pública). Sem ele o aceite saía com
+      // `userPubkey` e `p` vazios. A busca roda junto com o pré-check de
+      // corrida abaixo e, depois dele, espera no máximo 500 ms.
+      final compradorFuture =
+          (order.userPubkey ?? '').isEmpty ? _compradorDaOrdem(orderId) : null;
+
       // v531: RACE CHECK — antes de publicar, verificar se outro provedor já aceitou.
       // Sem isso, 2 provedores podem aceitar simultaneamente, ambos pagarem,
       // e só um ser reconhecido (o evento 30079 mais recente "vence" nos relays).
@@ -3207,36 +4471,26 @@ class OrderProvider with ChangeNotifier {
       // e a provedora perdedora foi parar na tela de billcode sem saber.
       // Agora: 0 relays vivos = bloqueia o aceite com mensagem clara e
       // botão de tentar de novo. Com ≥1 relay vivo, o fluxo antigo segue.
-      try {
-        final probeSw = Stopwatch()..start();
-        final relayProbe = await RelayService().probeOrderRelays();
-        probeSw.stop();
-        final relaysAlive = relayProbe.values.where((s) => s).length;
-        broLog('⏱️ [ACCEPT] v802 probe relays: ${probeSw.elapsedMilliseconds}ms — $relaysAlive/${RelayService.orderRelays.length} vivos');
-        if (relaysAlive == 0) {
-          _error = '⚠️ Sem conexão com os relays Nostr — não dá pra garantir que você não perca a corrida. Verifique sua internet e tente de novo.';
-          broLog('🚫 [acceptOrderAsProvider] v791 fail-closed: 0/${RelayService.orderRelays.length} relays responderam — aceite bloqueado');
-          _isLoading = false;
-          _immediateNotify();
-          return false;
-        }
-        broLog('🔌 [acceptOrderAsProvider] v791: $relaysAlive/${RelayService.orderRelays.length} relays vivos — seguindo');
-      } catch (e) {
-        // Probe falhou por exceção (improvável) — fail-closed também.
-        _error = '⚠️ Sem conexão com os relays Nostr — não dá pra garantir que você não perca a corrida. Verifique sua internet e tente de novo.';
-        broLog('🚫 [acceptOrderAsProvider] v791 fail-closed: probe exception — aceite bloqueado: $e');
-        _isLoading = false;
-        _immediateNotify();
-        return false;
-      }
+      // v983 [P3]: o probe de relays do v802 saiu do caminho critico.
+      //
+      // O auditor mediu 4,15 s aqui, ANTES de montar o evento. Somado ao
+
+
+      //
+      // O fail-closed do v791 continua existindo, mas agora e DIAGNOSTICO:
+      // se TODOS os relays falharem na publicacao, mostramos a mensagem
+      // clara. Nao bloqueia mais o toque.
       try {
         // v802: perRelayTimeout 3s + caller 4s (antes: 8s/6s). O pre-check é
         // o caminho feliz do aceite — relays mortos não podem custar 8s aqui.
         // A agregação v648 (todos os relays) continua; só o teto cai.
         final precheckSw = Stopwatch()..start();
-        final existingProvider = await _nostrOrderService
-            .fetchOrderProviderPubkey(orderId, perRelayTimeout: const Duration(seconds: 3))
-            .timeout(const Duration(seconds: 4), onTimeout: () => null);
+        final precheckOverride = racePrecheckOverrideForV983;
+        final existingProvider = precheckOverride != null
+            ? await precheckOverride()
+            : await _nostrOrderService
+                .fetchOrderProviderPubkey(orderId, perRelayTimeout: const Duration(seconds: 3))
+                .timeout(const Duration(seconds: 4), onTimeout: () => null);
         precheckSw.stop();
         broLog('⏱️ [ACCEPT] v802 pre-check corrida: ${precheckSw.elapsedMilliseconds}ms');
         if (existingProvider != null && existingProvider != providerPubkey) {
@@ -3249,6 +4503,33 @@ class OrderProvider with ChangeNotifier {
         }
       } catch (e) {
         broLog('⚠️ [acceptOrderAsProvider] race check falhou (seguindo mesmo assim): $e');
+      }
+
+      // v1003: comprador resolvido (ver compradorFuture acima). Depois do
+      // pré-check espera no máximo 500 ms: o aceite não pode atrasar (a
+
+      // aceite segue sem ele e os syncs seguintes preenchem (R5c/histórico).
+      if (compradorFuture != null) {
+        final comprador = await compradorFuture.timeout(
+            const Duration(milliseconds: 500),
+            onTimeout: () => null);
+        if (comprador == null) {
+          broLog('⚠️ v1003: comprador de ${orderId.substring(0, 8)} '
+              'desconhecido — o aceite segue sem ele');
+        } else if (comprador == providerPubkey) {
+          // v770 com o dono vindo do relay: a cópia da lista rápida não
+          // tem o comprador e passava pela trava acima.
+          broLog('🚫 v770/v1003: RECUSADO — aceite da própria ordem (dono no relay == eu)');
+          _error = 'Você não pode aceitar a sua própria ordem';
+          _isLoading = false;
+          _immediateNotify();
+          return false;
+        } else {
+          order = order.copyWith(userPubkey: comprador);
+          final i = _orders.indexWhere((o) => o.id == orderId);
+          if (i != -1) _preencherComprador(i, comprador);
+          broLog('🔑 v1003: comprador de ${orderId.substring(0, 8)} resolvido antes do aceite');
+        }
       }
 
       // vSEC-fix (UX, problema do "bro encontrado chegar antes"): CONFIRMAÇÃO
@@ -3272,10 +4553,15 @@ class OrderProvider with ChangeNotifier {
       }
 
       // Publicar aceita�?§�?£o no Nostr
-      final success = await _nostrOrderService.acceptOrderOnNostr(
-        order: order,
-        providerPrivateKey: privateKey,
-      );
+      final publishOverride = acceptPublishOverrideForV983;
+      final success = publishOverride != null
+          ? await publishOverride()
+          : await _nostrOrderService.acceptOrderOnNostr(
+              order: order,
+              providerPrivateKey: privateKey,
+              // v983 [P3]: horario do toque, nao o horario da assinatura.
+              acceptedAt: tapAt,
+            );
 
       broLog('ðŸ�?�µ [acceptOrderAsProvider] Resultado da publica�?§�?£o: $success');
 
@@ -3348,6 +4634,41 @@ class OrderProvider with ChangeNotifier {
         // Solução: persistir o aceite localmente (otimista) e RE-PUBLICAR o
         // evento 30079 em background até confirmar.
         broLog('⚠️ [acceptOrderAsProvider] publish não confirmado (sem corrida) — aceite otimista + republish em background');
+        // v983 [DINHEIRO]: FAIL-CLOSED do v791 restaurado.
+        //
+        // O auditor provou que o v983 tinha virado fail-OPEN: com 0 relays
+        // vivos o app marcava `acceptVerified = true`, gravava o aceite
+        // otimista e ainda republishava em background. O provedor achava que
+        // tinha aceitado sem nada ter chegado ao relay.
+        //
+        // Regra:
+        // - 0 relays vivos -> NAO aceita. Sem estado local, sem garantia,
+        //   sem republish. So a mensagem (sem botao novo).
+        // - >=1 relay vivo e o OK nao veio -> otimista + republish (como antes).
+        var relaysVivos = 0;
+        try {
+          final alive = await RelayService().probeOrderRelays();
+          relaysVivos = alive.values.where((v) => v).length;
+        } catch (_) {
+          relaysVivos = 0;
+        }
+
+        if (relaysVivos == 0) {
+          broLog('🚫 [acceptOrderAsProvider] v983 fail-closed: '
+              '0 relays vivos — aceite NAO confirmado, estado local revertido');
+          _error = '⚠️ Sem conexão com os relays Nostr — '
+              'não dá pra garantir que você não perca a corrida. '
+              'Verifique sua internet e tente de novo.';
+          // Reverter o aceite otimista: nada foi publicado.
+          _orders.removeWhere((o) => o.id == orderId);
+          await _saveOnlyUserOrders();
+          _isLoading = false;
+          _immediateNotify();
+          return false;
+        }
+
+        broLog('⚠️ [acceptOrderAsProvider] publish não confirmado '
+            '(sem corrida, $relaysVivos relays vivos) — aceite otimista + republish');
         acceptVerified = true;
         _retryAcceptPublishInBackground(order, privateKey);
       }
@@ -3566,7 +4887,7 @@ class OrderProvider with ChangeNotifier {
   }
 
   /// Provedor completa uma ordem - publica comprovante no Nostr e atualiza localmente
-  Future<bool> completeOrderAsProvider(String orderId, String proof, {String? providerInvoice, String? e2eId}) async {
+  Future<bool> completeOrderAsProvider(String orderId, String proof, {String? providerInvoice, String? e2eId, String? confirmationCode}) async {
     _isLoading = true;
     _error = null;
     _immediateNotify();
@@ -3646,11 +4967,27 @@ class OrderProvider with ChangeNotifier {
       // v563: timeout explícito de 25s. Antes não havia timeout aqui — se um
       // relay travasse, a função podia bloquear 90s+ levando o outer timeout
       // do _uploadReceipt a disparar e fazer o usuário precisar reenviar.
+      // v1003: o comprovante só sai cifrado para o comprador. Ordem aceita
+      // pela lista rápida do watchtower pode estar sem ele: completar aqui
+      // (Disponíveis/memória, depois o 30078 nos relays) antes de publicar.
+      if ((order.userPubkey ?? '').isEmpty) {
+        // v1004: primeiro o que o aparelho já sabe (o meu aceite assinado);
+        // a rede (30078 assinado pelo dono) só se ele não existir.
+        final comprador = compradorConhecidoLocal(order, myPkComplete) ??
+            await _compradorDaOrdem(orderId);
+        if (comprador != null && comprador != myPkComplete) {
+          order = order.copyWith(userPubkey: comprador);
+          final iComprador = _orders.indexWhere((o) => o.id == orderId);
+          if (iComprador != -1) _preencherComprador(iComprador, comprador);
+        }
+      }
       final success = await _nostrOrderService.completeOrderOnNostr(
         order: order,
         providerPrivateKey: privateKey,
         proofImageBase64: proof,
         providerInvoice: providerInvoice, // Invoice para receber pagamento
+        e2eId: e2eId,
+        confirmationCode: confirmationCode,
       ).timeout(
         const Duration(seconds: 25),
         onTimeout: () {
@@ -3671,7 +5008,13 @@ class OrderProvider with ChangeNotifier {
       }
 
       if (!success) {
-        _error = 'Falha ao publicar comprovante no Nostr';
+        // v1004: uma mensagem só, que a pessoa entende. Sem comprador não há
+        // cifra e o comprovante não sai em texto claro (v1003) — fica no log.
+        if ((order.userPubkey ?? '').isEmpty) {
+          broLog('⛔ v1004: comprovante de ${orderId.substring(0, 8)} não '
+              'publicado — comprador não encontrado (aceite, código e relays)');
+        }
+        _error = 'Erro ao enviar o comprovante. Tente de novo.';
         _isLoading = false;
         _immediateNotify();
         return false;
@@ -3721,6 +5064,158 @@ class OrderProvider with ChangeNotifier {
   }
 
 
+  /// v1002: início do laço da correção v257 em andamento (null = parado).
+  DateTime? _correcaoDeUserPubkeysDesde;
+
+  /// v1002: ordem -> quando buscá-la de novo depois de uma busca sem
+  /// resultado.
+  final Map<String, DateTime> _proximaCorrecaoDeUserPubkey = {};
+
+  /// v1002: espera depois de uma busca sem resultado na correção v257.
+  static const Duration esperaCorrecaoDeUserPubkey = Duration(hours: 1);
+
+  /// v1003: ordens já conferidas por [_curarProvedorPeloPagamento] nesta
+  /// sessão (uma busca por ordem).
+  final Set<String> _provedorConferidoNestaSessao = {};
+
+  /// v1003: provedor errado em ordem concluída que ESTE aparelho pagou.
+  ///
+
+
+  /// provedor local (bug que o v999 fechou para casos novos). O dinheiro foi
+  /// para o canônico, mas o histórico mostrava o perdedor, e o próprio
+  /// iPhone republicava 'completed' com o perdedor (09/12, 17:35 e 18:10).
+  ///
+  /// Só corrige com prova: o hash do pagamento deste aparelho é o
+  /// `payment_hash` da invoice publicada por exatamente um autor. Candidatas
+  /// só as ordens em que o autor do comprovante difere do provedor local.
+  Future<void> _curarProvedorPeloPagamento() async {
+    final eu = _currentUserPubkey;
+    if (eu == null || eu.isEmpty) return;
+    final candidatas = _orders.where((o) {
+      if (o.status != 'completed' || o.userPubkey != eu) return false;
+      if (_provedorConferidoNestaSessao.contains(o.id)) return false;
+      final autorDaProva = o.metadata?['proofImage_senderPubkey'];
+      final atual = o.providerId ?? '';
+      return autorDaProva is String &&
+          _hex64.hasMatch(autorDaProva) &&
+          atual.isNotEmpty &&
+          autorDaProva != atual;
+    }).take(5).toList();
+    if (candidatas.isEmpty) return;
+
+    var mudou = false;
+    for (final o in candidatas) {
+      _provedorConferidoNestaSessao.add(o.id);
+      // Prova do pagamento: a preimage guardada, que só existe quando ESTE
+      // aparelho liquidou o pagamento (v823a). O hash da tentativa
+      // (ProviderPaymentGuard) NÃO serve: é a última invoice que o app
+      // TENTOU pagar — pode ter ficado pendente ou falhado, e o v766 grava o
+      // hash da invoice que IA pagar quando acha um pagamento antigo pela
+      // descrição. Com ele a cura podia "corrigir" para quem não recebeu.
+      final hashPago = _hashDoPreimage(o.metadata?['paymentPreimage']);
+      if (hashPago == null) continue;
+      List<({String autor, String invoice})> invoices;
+      try {
+        invoices = await _nostrOrderService
+            .fetchInvoicesDaOrdem(o.id)
+            .timeout(const Duration(seconds: 15), onTimeout: () => const []);
+      } catch (_) {
+        continue;
+      }
+      final recebedores = <String>{
+        for (final inv in invoices)
+          if (hashDePagamentoDaInvoice(inv.invoice) == hashPago) inv.autor,
+      };
+      if (recebedores.length != 1) continue;
+      final quemRecebeu = recebedores.single;
+      if (quemRecebeu == o.providerId || quemRecebeu == eu) continue;
+      final i = _orders.indexWhere((x) => x.id == o.id);
+      if (i == -1) continue;
+      final antes = _orders[i].providerId ?? '';
+      _orders[i] = _orders[i].copyWith(providerId: quemRecebeu);
+      mudou = true;
+      broLog('🩹 v1003: ${o.id.substring(0, 8)} — provedor corrigido para '
+          '${quemRecebeu.substring(0, 8)} (era '
+          '${antes.length >= 8 ? antes.substring(0, 8) : antes}): o pagamento '
+          'deste aparelho foi para a invoice dele');
+      // A republicação do 'completed' com o provedor errado já estava nos
+      // relays: corrige lá também (o perdedor via a ordem como dele).
+      final pk = _nostrService.privateKey;
+      if (pk != null && pk.isNotEmpty) {
+        unawaited(_nostrOrderService
+            .updateOrderStatus(
+              privateKey: pk,
+              orderId: o.id,
+              newStatus: 'completed',
+              providerId: quemRecebeu,
+              orderUserPubkey: eu,
+              paymentProof: o.metadata?['paymentPreimage'] as String?,
+            )
+            .catchError((_) => false));
+      }
+    }
+    if (mudou) {
+      await _saveOrders();
+      _throttledNotify();
+    }
+  }
+
+  /// v1003: ordens já republicadas sem o `metadata` nesta sessão.
+  final Set<String> _metadataLimpoNestaSessao = {};
+
+  /// v1003: republica, sem o `metadata`, as minhas ordens cujo evento nos
+  /// relays ainda expõe o comprovante ([NostrOrderService.ordensComMetadataNoRelay]).
+  /// O 30078 é substituível pelo `d`: a versão nova troca a antiga nos
+  /// relays. Usa o republicador de status (v261, já sem `metadata`) com o
+  /// status local; ordem pendente ou sem status confiável fica de fora.
+  /// No máximo 3 por rodada e uma tentativa por ordem por sessão.
+  Future<void> _limparMetadataPublicado() async {
+    final eu = _currentUserPubkey;
+    if (eu == null || eu.isEmpty) return;
+    const comStatusParaRepublicar = {
+      'accepted', 'awaiting_confirmation', 'completed', 'cancelled',
+      'liquidated', 'disputed',
+    };
+    final alvo = <Order>[];
+    for (final id in _nostrOrderService.ordensComMetadataNoRelay) {
+      if (alvo.length >= 3) break;
+      if (_metadataLimpoNestaSessao.contains(id)) continue;
+      final i = _orders.indexWhere((o) => o.id == id);
+      if (i == -1) continue;
+      final o = _orders[i];
+      if (o.userPubkey != eu || !comStatusParaRepublicar.contains(o.status)) {
+        continue;
+      }
+      alvo.add(o);
+    }
+    for (final o in alvo) {
+      _metadataLimpoNestaSessao.add(o.id);
+      broLog('🧹 v1003: ${o.id.substring(0, 8)} — republicando a ordem sem '
+          'o metadata (comprovante exposto no relay)');
+      await _republishOrderEventWithTerminalStatus(o, o.status);
+    }
+  }
+
+  @visibleForTesting
+  Future<void> debugLimparMetadataPublicadoForV1003() =>
+      _limparMetadataPublicado();
+
+  static String? _hashDoPreimage(Object? preimage) {
+    if (preimage is! String) return null;
+    final hex = preimage.trim().toLowerCase();
+    if (!_hex64.hasMatch(hex)) return null;
+    final bytes = <int>[
+      for (var k = 0; k < 64; k += 2)
+        int.parse(hex.substring(k, k + 2), radix: 16),
+    ];
+    return crypto.sha256.convert(bytes).toString();
+  }
+
+  @visibleForTesting
+  Future<void> debugCurarProvedorPeloPagamentoForV1003() =>
+      _curarProvedorPeloPagamento();
+
   /// v257: Corrigir ordens com userPubkey corrompido e republicar nos relays
   /// Quando o provedor publicou um update, o userPubkey no content/tag ficou errado
   /// (apontava para o provedor em vez do criador da ordem).
@@ -3731,13 +5226,43 @@ class OrderProvider with ChangeNotifier {
     
     final privateKey = _nostrService.privateKey;
     if (privateKey == null) return;
-    
+
+    // v1002: medido em 09/12 no iPhone — 719 buscas sem resultado em 25 min
+    // (até 7 relays cada). As mesmas ~26 ordens eram buscadas a cada ciclo,
+    // e o timeout de 20 s de quem chama não para o laço: 2 a 3 laços rodavam
+    // ao mesmo tempo. Agora um laço por vez (o limite de 10 min só protege
+    // contra um laço travado) e ordem não encontrada espera 1 h.
+    final agora = DateTime.now();
+    final desde = _correcaoDeUserPubkeysDesde;
+    if (desde != null && agora.difference(desde) < const Duration(minutes: 10)) {
+      return;
+    }
+    final orderIdsToFix = _ordersNeedingUserPubkeyFix.where((id) {
+      final proxima = _proximaCorrecaoDeUserPubkey[id];
+      return proxima == null || !agora.isBefore(proxima);
+    }).toList();
+    if (orderIdsToFix.isEmpty) return;
+    _correcaoDeUserPubkeysDesde = agora;
+    try {
+      await _corrigirUserPubkeys(orderIdsToFix, privateKey);
+    } finally {
+      if (identical(_correcaoDeUserPubkeysDesde, agora)) {
+        _correcaoDeUserPubkeysDesde = null;
+      }
+    }
+  }
+
+  Future<void> _corrigirUserPubkeys(
+      List<String> orderIdsToFix, String privateKey) async {
     broLog('v257-FIX:  ordens com userPubkey corrompido');
     
     int fixed = 0;
-    final orderIdsToFix = List<String>.from(_ordersNeedingUserPubkeyFix);
     
     for (final orderId in orderIdsToFix) {
+      // v1002: sucesso tira a ordem do conjunto; qualquer outro desfecho
+      // espera [esperaCorrecaoDeUserPubkey].
+      _proximaCorrecaoDeUserPubkey[orderId] =
+          DateTime.now().add(esperaCorrecaoDeUserPubkey);
       try {
         // Buscar a ordem original no Nostr para obter o userPubkey correto
         final originalData = await _nostrOrderService.fetchOrderFromNostr(orderId).timeout(
@@ -3770,6 +5295,7 @@ class OrderProvider with ChangeNotifier {
             newStatus: order.status,
             providerId: order.providerId,
             orderUserPubkey: realUserPubkey,
+            paymentProof: atestadoParaRepublicar(order, _currentUserPubkey), // v1004
           );
           
           if (success) {
@@ -3831,6 +5357,10 @@ class OrderProvider with ChangeNotifier {
       final isOwner = o.userPubkey == _currentUserPubkey;
       final isProvider = o.providerId == _currentUserPubkey;
       if (!isOwner && !isProvider) return false;
+
+
+      // perdedor "adotou" a disputa publicando 'disputed' como provedor).
+      if (!isOwner && o.metadata?['lostRace'] == true) return false;
       
       // So reparar status reparaveis
       if (!repairableStatuses.contains(o.status)) return false;
@@ -3870,57 +5400,77 @@ class OrderProvider with ChangeNotifier {
       broLog('AUTO-REPAIR: limitado a $_maxRepairBatchSize de ${ordersToRepair.length} (v259 batch limit)');
     }
     
-    int repaired = 0;
-    for (final order in batch) {
-      try {
-        // v255: Tentar popular providerId de metadata se estiver null
-        String? effectiveProviderId = order.providerId;
-        if (effectiveProviderId == null || effectiveProviderId.isEmpty) {
-          effectiveProviderId = order.metadata?['providerId'] as String?;
-          effectiveProviderId ??= order.metadata?['provider_id'] as String?;
-          if (effectiveProviderId != null && effectiveProviderId.isNotEmpty) {
-            broLog('AUTO-REPAIR: providerId recuperado de metadata: ${effectiveProviderId.substring(0, 16)}');
-            final idx = _orders.indexWhere((o) => o.id == order.id);
-            if (idx != -1) {
-              _orders[idx] = _orders[idx].copyWith(providerId: effectiveProviderId);
+    // v958 [PERF]: reparos em PARALELO.
+    //
+    // Antes era um `for` sequencial com 500ms de delay entre cada ordem.
+    // Medido no aparelho: 3 ordens levavam 30-45s CADA (publicacao em 5
+    // relays), e o timeout global de 30s abortava no meio. O sync inteiro
+    // ficava em ~52s e o usuario perdia a corrida de aceite.
+    //
+    // Agora as 3 do batch rodam juntas. O tempo cai para o MAIOR delas.
+    final results = await Future.wait(
+      batch.map((order) async {
+        try {
+          String? effectiveProviderId = order.providerId;
+          if (effectiveProviderId == null || effectiveProviderId.isEmpty) {
+            effectiveProviderId = order.metadata?['providerId'] as String?;
+            effectiveProviderId ??= order.metadata?['provider_id'] as String?;
+            if (effectiveProviderId != null && effectiveProviderId.isNotEmpty) {
+              broLog('AUTO-REPAIR: providerId recuperado de metadata: ${effectiveProviderId.substring(0, 16)}');
+              final idx = _orders.indexWhere((o) => o.id == order.id);
+              if (idx != -1) {
+                _orders[idx] = _orders[idx].copyWith(providerId: effectiveProviderId);
+              }
             }
           }
+
+          if (effectiveProviderId != null &&
+              effectiveProviderId == _currentUserPubkey &&
+              order.userPubkey == _currentUserPubkey) {
+            broLog('AUTO-REPAIR: SKIP self-reference! orderId=${order.id.substring(0, 8)}');
+            return false;
+          }
+
+          broLog('Reparando: orderId=${order.id.substring(0, 8)} status=${order.status}');
+          // v983 [F3]: NAO esperar a publicacao.
+          //
+          // Medido no aparelho (build 984): esta rotina era a maior rajada
+          // restante da manutencao - 14.220 ms no primeiro ciclo, 5 ms nos
+          // seguintes. Mesmo defeito da republicacao de `completed`:
+          // `updateOrderStatus` espera o relay mais lento (15 s de prazo) e
+          // repete uma vez quando ele nao responde.
+          //
+          // O reparo e IDEMPOTENTE: republica o status que a ordem ja tem
+          // localmente, em evento replaceable (#d unico). Nao move dinheiro.
+          // A flag `_autoRepairDoneThisSession` ja foi marcada acima, entao
+          // disparar sem esperar nao vira tempestade.
+          final publicar = republishPublishOverrideForV983 ??
+              (({required String orderId, String? paymentProof}) =>
+                  _nostrOrderService.updateOrderStatus(
+                    privateKey: privateKey,
+                    orderId: orderId,
+                    newStatus: order.status,
+                    providerId: effectiveProviderId,
+                    orderUserPubkey: order.userPubkey,
+                    paymentProof: paymentProof,
+                  ));
+          unawaited(publicar(
+                  orderId: order.id,
+                  // v1004: o reparo não pode apagar a prova de entrega.
+                  paymentProof: atestadoParaRepublicar(order, _currentUserPubkey))
+              .then((ok) => broLog(ok
+                  ? 'Reparada: orderId=${order.id.substring(0, 8)}'
+                  : 'Falha ao reparar: orderId=${order.id.substring(0, 8)}'))
+              .catchError((Object e) => broLog('AUTO-REPAIR exception: $e')));
+          return true;
+        } catch (e) {
+          broLog('AUTO-REPAIR exception: $e');
+          return false;
         }
-        
-        // v257: NUNCA publicar com providerId == userPubkey (self-reference invalida)
-        // Se o usuario criou a ordem E o providerId aponta para ele mesmo, algo esta errado.
-        // Neste caso, limpar providerId para evitar poluir relays com dados incorretos.
-        if (effectiveProviderId != null && 
-            effectiveProviderId == _currentUserPubkey && 
-            order.userPubkey == _currentUserPubkey) {
-          broLog('AUTO-REPAIR: SKIP self-reference! orderId=${order.id.substring(0, 8)} providerId igual ao userPubkey - dados corrompidos, nao republicar');
-          continue;
-        }
-        
-        broLog('Reparando: orderId=${order.id.substring(0, 8)} status=${order.status} providerId=${effectiveProviderId?.substring(0, 16) ?? "NULL"}');
-        
-        final success = await _nostrOrderService.updateOrderStatus(
-          privateKey: privateKey,
-          orderId: order.id,
-          newStatus: order.status,
-          providerId: effectiveProviderId,
-          orderUserPubkey: order.userPubkey,
-        );
-        
-        if (success) {
-          repaired++;
-          broLog('Reparada: orderId=${order.id.substring(0, 8)}');
-        } else {
-          broLog('Falha ao reparar: orderId=${order.id.substring(0, 8)}');
-        }
-        
-        // Pequeno delay entre reparacoes para nao sobrecarregar relays
-        await Future.delayed(const Duration(milliseconds: 500));
-      } catch (e) {
-        broLog('AUTO-REPAIR exception: $e');
-      }
-    }
-    
+      }),
+    );
+    final repaired = results.where((r) => r).length;
+
     _autoRepairDoneThisSession = true;
     broLog('AUTO-REPAIR concluido: $repaired/${batch.length} reparadas (de ${ordersToRepair.length} total, flag sessao ativado)');
   }
@@ -4169,6 +5719,7 @@ class OrderProvider with ChangeNotifier {
         newStatus: 'liquidated',
         providerId: _currentUserPubkey,
         orderUserPubkey: order.userPubkey,
+        paymentProof: atestadoParaRepublicar(order, _currentUserPubkey), // v1004
       );
 
       if (!success) {
@@ -4304,6 +5855,41 @@ class OrderProvider with ChangeNotifier {
 
   @visibleForTesting
   Future<void> debugAutoPayLiquidatedOrders() => _autoPayLiquidatedOrders();
+
+  /// v1003: ordem -> quando o AutoPay pode tentar de novo depois de falhar.
+  final Map<String, DateTime> _autoPayProximaTentativa = {};
+  final Map<String, int> _autoPayFalhasSeguidas = {};
+
+  Duration _registrarFalhaDoAutoPay(String orderId) {
+    const esperas = [
+      Duration(minutes: 1),
+      Duration(minutes: 5),
+      Duration(minutes: 15),
+      Duration(minutes: 30),
+    ];
+    final falhas = (_autoPayFalhasSeguidas[orderId] ?? 0) + 1;
+    _autoPayFalhasSeguidas[orderId] = falhas;
+    final espera = esperas[(falhas - 1).clamp(0, esperas.length - 1)];
+    _autoPayProximaTentativa[orderId] = DateTime.now().add(espera);
+    return espera;
+  }
+
+  @visibleForTesting
+  void debugLiberarEsperaDoAutoPayForV1003() => _autoPayProximaTentativa.clear();
+
+  @visibleForTesting
+  Future<void> debugCheckAutoLiquidationForV1001() => _checkAutoLiquidation();
+
+  /// v1004: ordem criada antes da prova de entrega dos dois lados (v823,
+  /// 19/11/2026) nunca é paga automaticamente. Naquela época o app falhava
+  /// em pagar e em registrar pagamentos; essas ordens provavelmente já foram
+
+
+  static final DateTime corteDoAutoPay = DateTime(2026, 11, 19);
+
+  @visibleForTesting
+  static bool antesDoCorteDoAutoPay(Order o) =>
+      o.createdAt.isBefore(corteDoAutoPay);
   
   Future<void> _autoPayLiquidatedOrders() async {
     if (onAutoPayLiquidation == null) return;
@@ -4344,6 +5930,8 @@ class OrderProvider with ChangeNotifier {
       if (clearedAnyStale) await _saveOrders();
       final unpaidLiquidated = _orders.where((order) {
         if (!autopayEligibleStatuses.contains(order.status)) return false;
+        // v1004: ordem anterior à prova de entrega nunca é paga sozinha.
+        if (antesDoCorteDoAutoPay(order)) return false;
         // Sou o criador da ordem (usu�rio que precisa pagar)
         if (order.userPubkey != _currentUserPubkey) return false;
         // Sou o provedor? Ent�o n�o preciso pagar a mim mesmo
@@ -4411,14 +5999,26 @@ class OrderProvider with ChangeNotifier {
         return;
       }
       
-      broLog('[AutoPay] ${unpaidLiquidated.length} ordens liquidadas pendentes de pagamento');
-      
-      for (final order in unpaidLiquidated) {
+      final agoraAutoPay = DateTime.now();
+      // v1003: ordem que falhou espera antes de tentar de novo (1, 5, 15,
+      // 30 min). Medido em 09/12 no iPhone: 4 ordens sem invoice do
+      // provedor (eventos apagados dos relays) eram tentadas a cada ciclo,
+      // ~8 s e 7 relays por ordem, o dia inteiro. As regras de quem pode ser
+      // pago não mudam; só a frequência.
+      final devidas = unpaidLiquidated.where((o) {
+        final proxima = _autoPayProximaTentativa[o.id];
+        return proxima == null || !agoraAutoPay.isBefore(proxima);
+      }).toList();
+      if (devidas.isEmpty) return;
+      broLog('[AutoPay] ${devidas.length} de ${unpaidLiquidated.length} ordens liquidadas pendentes de pagamento');
+      for (final order in devidas) {
         try {
           broLog('[AutoPay] Pagando ordem ${order.id.substring(0, 8)}...');
           final success = await onAutoPayLiquidation!(order.id, order);
           
           if (success) {
+            _autoPayProximaTentativa.remove(order.id);
+            _autoPayFalhasSeguidas.remove(order.id);
             // Marcar como paga localmente
             final index = _orders.indexWhere((o) => o.id == order.id);
             if (index != -1) {
@@ -4432,9 +6032,12 @@ class OrderProvider with ChangeNotifier {
             }
             broLog('[AutoPay] ? Ordem ${order.id.substring(0, 8)} paga com sucesso');
           } else {
-            broLog('[AutoPay] ?? Ordem ${order.id.substring(0, 8)} falhou no pagamento');
+            final espera = _registrarFalhaDoAutoPay(order.id);
+            broLog('[AutoPay] ?? Ordem ${order.id.substring(0, 8)} falhou no pagamento '
+                '(próxima tentativa em ${espera.inMinutes} min)');
           }
         } catch (e) {
+          _registrarFalhaDoAutoPay(order.id);
           broLog('[AutoPay] ? Erro ao pagar ${order.id.substring(0, 8)}: $e');
         }
       }
@@ -4473,17 +6076,18 @@ class OrderProvider with ChangeNotifier {
       final meta = Map<String, dynamic>.from(_orders[idx].metadata ?? {});
       final existing = (meta['billCode'] as String?) ?? '';
       if (existing.isNotEmpty && existing != '[encrypted]') return true; // já tem
-      meta['billCode_nip44'] = res['blob'];
-      // Descriptografar já (lado provedor): ECDH(myPriv, senderPub)
+      final buyer = _orders[idx].userPubkey?.toLowerCase();
+      final sender = res['senderPubkey']?.toLowerCase();
       final myPriv = nostrPrivateKey;
-      if (myPriv != null) {
-        try {
-          final plain = _nostrOrderService.decryptNip44(res['blob']!, myPriv, res['senderPubkey']!);
-          if (plain.isNotEmpty) meta['billCode'] = plain;
-        } catch (e) {
-          broLog('⚠️ v688 fallback decrypt falhou: $e');
-        }
+      final blob = res['blob'];
+      if (buyer == null || buyer.isEmpty || buyer != sender ||
+          myPriv == null || blob == null) {
+        return false;
       }
+      final plain = _nostrOrderService.decryptNip44(blob, myPriv, buyer);
+      if (plain.isEmpty) return false;
+      meta['billCode_nip44'] = blob;
+      meta['billCode'] = plain;
       _orders[idx] = _orders[idx].copyWith(metadata: meta);
       await _saveOrders();
       notifyListeners();
@@ -4518,65 +6122,52 @@ class OrderProvider with ChangeNotifier {
   /// assinante do comprovante — regra v713/v714. Caso real 58ebf198:
   /// mostrava c4bc52b5 (iPhone da Carol, aceite tardio) mas quem pagou e
   /// comprovou foi 95a800b7.
+  @visibleForTesting
+  Future<void> debugHealProviderIdFromProofForV1008() =>
+      _healProviderIdFromProof();
+
   Future<void> _healProviderIdFromProof() async {
-    var changed = false;
-    final healedOrders = <Order>[];
-    var checked = 0;
-    for (var i = 0; i < _orders.length; i++) {
-      final o = _orders[i];
-      // v717d: ordens TERMINAIS não reescrevemos (história liquidada fica como
-      // está — correção financeira é via mediação, não retroativa local).
-      const terminal = ['completed', 'liquidated', 'cancelled'];
-      if (terminal.contains(o.status)) continue;
-      var sender = o.metadata?['proofImage_senderPubkey']?.toString();
-      // v717d: a metadata pode ter o autor POLUÍDO pelo merge accept×complete
-      // (58ebf198: proofImage_senderPubkey=c4bc52b5, autor real=95a800b7).
-      // O relay é autoridade: o evento que TEM o comprovante, assinado.
-      if (o.status == 'awaiting_confirmation' || o.metadata?['proofReceivedAt'] != null) {
-        try {
-          final proof = await _nostrOrderService.fetchProofFromRelay(o.id)
-              .timeout(const Duration(seconds: 6), onTimeout: () => null);
-          if (proof?['senderPubkey'] != null && proof!['senderPubkey']!.isNotEmpty) {
-            sender = proof['senderPubkey'];
-          }
-        } catch (_) {}
-      }
-      if (sender == null || sender.isEmpty) continue;
-      checked++;
-      if (o.providerId == sender) continue;
-      // v798: trava de ouro — providerId já congelado no canônico; a cura v716
-      // não pode sobrescrever (o lock foi gravado com prova do canônico).
-      if (o.metadata?['billcode_locked'] == true) {
-        broLog('🔒 v798: cura v716 de ${o.id.substring(0, 8)} BLOQUEADA — trava de ouro ativa (canônico=${(o.metadata?['billcode_locked_to']?.toString() ?? "?").substring(0, 8)}).');
-        continue;
-      }
-            // v781 (H2): a republicacao da cura serializa o objeto LOCAL inteiro.
-            // Se a metadata carrega o proofImage_senderPubkey POLUIDO (causa raiz
-            // do caso 58ebf198), o publish sobrescreve o campo bom do relay com o
-            // ruim e a cura se desfaz no proximo sync. O relay e autoridade: o
-            // autor da prova fresco que curou o providerId tambem curah a metadata.
-            final healedMeta = Map<String, dynamic>.from(o.metadata ?? {});
-            if (healedMeta['proofImage_senderPubkey'] != null &&
-                healedMeta['proofImage_senderPubkey'] != sender) {
-              healedMeta['proofImage_senderPubkey'] = sender;
-              healedMeta['proofSenderHealedAt'] = DateTime.now().toIso8601String();
-              broLog('v781-H2: proofImage_senderPubkey de ${o.id.substring(0, 8)} realinhado ao autor do relay (${sender.substring(0, 8)})');
-            }
-            _orders[i] = o.copyWith(providerId: sender, metadata: healedMeta);
-            healedOrders.add(_orders[i]);
-      changed = true;
-      broLog('🩹 v716: providerId de ${o.id.substring(0, 8)} curado pro autor do comprovante (${sender.substring(0, 8)})');
-    }
-    broLog('🩹 v717: cura de providerId rodou — $checked ordem(ns) com prova, ${healedOrders.length} curada(s)');
-    if (changed) {
-      _saveOnlyUserOrders();
-      _immediateNotify();
-      // v717: REPUBLICAR o 30078 corrigido — senão o relay segue com o
-      // providerId errado e re-corrompe o local a cada sync (caso 58ebf198:
-      // a tela mostrava o aceite tardio mesmo após a cura local).
-      for (final healed in healedOrders) {
-        _publishOrderToNostr(healed).then((_) =>
-            broLog('🩹 v717: ordem ${healed.id.substring(0, 8)} republicada com providerId curado'));
+    const terminal = {'completed', 'liquidated', 'cancelled'};
+    final account = _currentUserPubkey;
+    if (account == null || account.isEmpty) return;
+
+    for (final order in List<Order>.of(_orders)) {
+      if (terminal.contains(order.status) ||
+          order.metadata?['billcode_locked'] == true) continue;
+      if (order.status != 'awaiting_confirmation' &&
+          order.metadata?['proofReceivedAt'] == null &&
+          order.metadata?['proofImage_senderPubkey'] == null) continue;
+
+      try {
+        final proof = await _nostrOrderService.fetchProofFromRelay(order.id)
+            .timeout(const Duration(seconds: 6));
+        final sender = proof?['senderPubkey'];
+        if (sender == null || sender.isEmpty || proof?['conflict'] != null ||
+            sender == order.providerId) continue;
+
+        final acceptance = await (apiGetCanonicoForTest ?? ApiService().get)(
+                '/canonical/${Uri.encodeComponent(order.id)}')
+            .timeout(const Duration(seconds: 6));
+        if (acceptance?['known'] != true || acceptance?['canonical'] != sender) continue;
+
+        // Sync or an account switch may have replaced the order during either lookup.
+        if (_currentUserPubkey != account) return;
+        final index = _orders.indexWhere((current) => identical(current, order));
+        if (index < 0 || order.metadata?['billcode_locked'] == true) continue;
+        final healed = order.copyWith(providerId: sender, metadata: {
+          ...?order.metadata,
+          'proofImage_senderPubkey': sender,
+          'proofSenderHealedAt': DateTime.now().toIso8601String(),
+        });
+        _orders[index] = healed;
+        _immediateNotify();
+        await _saveOnlyUserOrders();
+        if (_currentUserPubkey == account && healed.userPubkey == account &&
+            _orders.any((current) => identical(current, healed))) {
+          await _publishOrderToNostr(healed);
+        }
+      } catch (e) {
+        broLog('Provider reconciliation deferred for ${order.id}: $e');
       }
     }
   }
@@ -4760,9 +6351,8 @@ class OrderProvider with ChangeNotifier {
         if (providerId.toString().isEmpty) return false;
         if (providerId == _currentUserPubkey) return false;
         final meta = order.metadata ?? const {};
-        // v678: já reembolsada mas SEM a taxa paga ainda é candidata (a taxa
-        // será enviada no loop abaixo — antes disputas nunca pagavam os 2%)
-        if (meta['disputeProviderPaid'] == true && PlatformFeeService.isFeePaid(order.id)) return false;
+        // Não cobrar retroativamente ao redescobrir uma disputa encerrada.
+        if (meta['disputeProviderPaid'] == true) return false;
         // v720: NÃO depender da marca local de disputa — o app do comprador
         // pode nunca ter ficado sabendo dela (caso REAL 4f486f3d: disputa
         // publicada via kind1, app antigo não sincronizou o canal novo, a
@@ -4798,21 +6388,11 @@ class OrderProvider with ChangeNotifier {
           // isFeePaid impede duplicidade.
           if (!PlatformFeeService.isFeePaid(order.id)) {
             try {
-              final expectedSats = (order.btcAmount * 100000000).toInt();
-              if (expectedSats > 0) {
-                final feeOk = await PlatformFeeService.sendPlatformFee(
-                  orderId: order.id,
-                  totalSats: expectedSats,
-                );
-                broLog('[DisputeAutoPay] Taxa plataforma p/ ordem ${order.id.substring(0, 8)}: ${feeOk ? "paga" : "falhou (retenta no próximo sync)"}');
-              }
+              await requestOrderPlatformFee(order);
             } catch (e) {
               broLog('[DisputeAutoPay] erro ao pagar taxa: $e');
             }
           }
-          // Já reembolsada numa rodada anterior → só a taxa faltava → pronto
-          final alreadyReimbursed = (order.metadata ?? const {})['disputeProviderPaid'] == true;
-          if (alreadyReimbursed) continue;
           broLog('[DisputeAutoPay] Ordem ${order.id.substring(0, 8)} resolvida p/ provedor — pagando reembolso ao admin...');
           final success = await onAutoPayDisputeReimbursement!(order.id, order);
           if (success) {
@@ -4912,29 +6492,156 @@ class OrderProvider with ChangeNotifier {
   /// reinstalação), fora do cooldown de 10min entre tentativas. Extraído p/ teste.
   List<Order> _computeReconcilePayCandidates() {
     final now = DateTime.now();
-    final windowStart = now.subtract(const Duration(days: 5));
     return _orders.where((order) {
       if (order.status != 'completed') return false;
       if (order.userPubkey != _currentUserPubkey) return false;
       final meta = order.metadata ?? const <String, dynamic>{};
-      // Já confirmada como paga por outro fluxo
-      if (meta['providerPaidAt'] != null) return false;
-      // Resolvidas por disputa têm pagadores próprios (winner/reimbursement)
+
+      // v976: SEM janela de tempo e SEM descarte por `providerPaidAt`.
+      //
+      // O bug do v968 gravava `providerPaidAt` com o pagamento ainda em
+      // `pending` ? o provedor nao recebia e a ordem ficava presa para sempre
+
+      // criei, a cada sync, e a decisao sai de `decidirPagamentoDoProvedor`.
+      //
+      // `providerPaidVerifiedAt` evita reconsultar o que ja foi provado.
+      if (meta['providerPaidVerifiedAt'] != null) return false;
+
+      // Resolvidas por disputa tem pagadores proprios (winner/reimbursement).
       if (meta['wasDisputed'] == true) return false;
-      // Janela de 5 dias (âncora: completedAt → proofReceivedAt → createdAt)
-      final anchorStr = meta['completedAt']?.toString() ??
-          meta['proofReceivedAt']?.toString() ??
-          order.createdAt.toIso8601String();
-      final anchor = DateTime.tryParse(anchorStr) ?? order.createdAt;
-      if (anchor.isBefore(windowStart)) return false;
-      // Cooldown de 10 min entre tentativas (não martelar a carteira/relays)
+
+      // Cooldown de 10 min entre tentativas (nao martelar a carteira/relays).
+      // v1003: 6 h quando ESTE aparelho nunca tentou pagar a ordem. Sem
+      // tentativa local a decisão (v977) só pode ser "jaPago" ou "esperar" —
+      // nunca paga — e cada verificação lista o histórico INTEIRO da
+      // carteira. Medido em 09/12 no iPhone: 36 ordens antigas reverificadas
+      // a cada 10 min, todas "esperar" (3 listagens a cada ~50 s).
       final lastStr = meta['reconcilePaymentLastAttempt']?.toString();
       if (lastStr != null) {
         final last = DateTime.tryParse(lastStr);
-        if (last != null && now.difference(last).inMinutes < 10) return false;
+        final semTentativaLocal =
+            (ProviderPaymentGuard.attemptHashFor(order.id) ?? '').isEmpty;
+        final espera = semTentativaLocal
+            ? const Duration(hours: 6)
+            : const Duration(minutes: 10);
+        if (last != null && now.difference(last) < espera) return false;
       }
       return true;
     }).toList();
+  }
+
+  /// v977: liga a regra no app. Le o historico da carteira, a preimage do
+  /// relay e o registro local de tentativa, e devolve a decisao.
+  ///
+  /// ## Por que existe
+  ///
+  /// O v976 criou `decidirPagamentoDoProvedor` mas NUNCA a chamou ? o handler
+  /// do ReconcilePay continuava usando `verifySettledProviderPayment`, sem
+  /// conferir preimage e sem trava. Os 12 testes verificavam uma funcao que o
+  /// app nao executava.
+  ///
+  /// Aqui a ligacao fica num metodo testavel (nao num closure do main.dart).
+  Future<DecisaoPagamentoProvedor> decidirPagamentoProvedorParaOrdem({
+    required String orderId,
+    required Order order,
+    required Future<List<Map<String, dynamic>>> Function() consultarHistorico,
+    required Future<bool> Function() preimageNoRelay,
+  }) async {
+    // 1. Preimage no relay.
+    var preimageValida = false;
+    try {
+      preimageValida = await preimageNoRelay();
+    } catch (_) {
+      preimageValida = false;
+    }
+
+    // 2. Historico da carteira.
+    List<Map<String, dynamic>> historico = const [];
+    var historicoOk = false;
+    try {
+      historico = await consultarHistorico();
+      historicoOk = true;
+    } catch (_) {
+      historicoOk = false;
+    }
+
+    // 3. Registro local de tentativa (a trava).
+    final tentativaLocal = ProviderPaymentGuard.attemptHashFor(orderId);
+
+    return decidirPagamentoDoProvedor(
+      historico: historico,
+      orderId: orderId,
+      preimageValida: preimageValida,
+      historicoOk: historicoOk,
+      tentativaLocalHash: tentativaLocal,
+      tentativasLocais: ProviderPaymentGuard.attemptHashesFor(orderId),
+      bloquearReenvio: ProviderPaymentGuard.hasIncompleteHistory(orderId) ||
+          ProviderPaymentGuard.isPaid(orderId),
+    );
+  }
+
+  /// Uma cobrança renovada não é uma nova obrigação. A ausência de uma
+  /// tentativa no histórico não é evidência de falha. A descrição curta pode
+  /// impedir um reenvio, mas sozinha não identifica uma ordem para dar baixa.
+  static DecisaoPagamentoProvedor decidirPagamentoDoProvedor({
+    required List<Map<String, dynamic>> historico,
+    required String orderId,
+    required bool preimageValida,
+    required bool historicoOk,
+    required String? tentativaLocalHash,
+    Iterable<String> tentativasLocais = const [],
+    bool bloquearReenvio = false,
+    String? hashInvoiceAtual,
+    bool permitirPrimeiroEnvio = false,
+  }) {
+    if (preimageValida) return DecisaoPagamentoProvedor.jaPago;
+    if (!historicoOk || orderId.trim().isEmpty) {
+      return DecisaoPagamentoProvedor.esperar;
+    }
+
+    final tentativas = {
+      ...tentativasLocais,
+      if (tentativaLocalHash != null) tentativaLocalHash,
+    }.map((h) => h.trim().toLowerCase()).where((h) => h.isNotEmpty).toSet();
+    final atual = hashInvoiceAtual?.trim().toLowerCase() ?? '';
+    final shortId = orderId.length > 8 ? orderId.substring(0, 8) : orderId;
+    final falhas = <String>{};
+    var incerto = bloquearReenvio;
+    for (final p in historico) {
+      final hash = p['paymentHash']?.toString().trim().toLowerCase() ?? '';
+      final vinculado = hash.isNotEmpty &&
+          (tentativas.contains(hash) || hash == atual);
+      if (p['type'] != 'sent') {
+        if (vinculado) incerto = true;
+        continue;
+      }
+      if (!vinculado &&
+          !(p['description']?.toString() ?? '').contains(shortId)) {
+        continue;
+      }
+      final st = (p['status']?.toString().trim().toLowerCase() ?? '')
+          .replaceFirst(RegExp(r'^paymentstatus\.'), '');
+      final pre = p['preimage']?.toString().trim() ?? '';
+      if ((p['error']?.toString() ?? '').isNotEmpty ||
+          p['pending'] == true || p['mayStillSucceed'] == true) {
+        incerto = true;
+      } else if (vinculado && (st == 'completed' || st == 'complete') &&
+          PaymentProof.verifyPreimage(preimageHex: pre, paymentHashHex: hash)) {
+        return DecisaoPagamentoProvedor.jaPago;
+      } else if (st == 'failed' && pre.isEmpty && p['paid'] != true) {
+        if (vinculado) falhas.add(hash);
+      } else {
+        // Pendente, status desconhecido, descrição ambígua ou prova ausente.
+        // Continuar: uma tentativa mais antiga pode trazer a prova válida.
+        incerto = true;
+      }
+    }
+
+    if (incerto || !falhas.containsAll(tentativas) ||
+        (tentativas.isEmpty && !(permitirPrimeiroEnvio && atual.isNotEmpty))) {
+      return DecisaoPagamentoProvedor.esperar;
+    }
+    return DecisaoPagamentoProvedor.pagarDeNovo;
   }
 
   @visibleForTesting
@@ -4955,6 +6662,11 @@ class OrderProvider with ChangeNotifier {
     _isReconcilingCompletedUnpaid = true;
     try {
       final candidates = _computeReconcilePayCandidates();
+      // v976: diagnostico ? sem isso nao da para saber se a reconciliacao
+      // rodou e nao achou candidata, ou se nunca rodou.
+      broLog('[ReconcilePay] rodou: ${candidates.length} candidata(s) '
+          'de ${_orders.where((o) => o.status == 'completed').length} '
+          'ordem(ns) completed');
       if (candidates.isEmpty) return;
       final batch = candidates.take(3).toList();
       final now = DateTime.now();
@@ -4998,138 +6710,97 @@ class OrderProvider with ChangeNotifier {
   // v622: Reconciliação de taxa da plataforma.
   bool _isReconcilingFees = false;
 
-  /// v622: Varre ordens concluídas onde EU (comprador) paguei o provedor mas a
-  /// taxa da plataforma NÃO foi enviada, e envia a taxa pendente.
-  ///
-  /// PORQUÊ: a taxa era enviada num único momento (logo após pagar o provedor),
-  /// sem retry. Se o pagamento ao provedor tinha sido bloqueado (bug v489-v621)
-  /// ou o envio da taxa falhou por rede, a taxa se perdia para sempre — a ordem
-  /// já estava 'completed' e o código da taxa nunca mais rodava. Isso explica
-  /// "várias ordens mas só duas taxas entraram". A taxa sai do saldo que o
-  /// comprador JÁ reservou (base+5%): quando a taxa falhou, os 2% ficaram na
-  /// carteira dele, então enviá-los agora é correto (não cobra a mais).
-  ///
-  /// Janela de 5 dias limita risco de dupla cobrança caso o tracking local
-  /// (_paidOrderIds) tenha sido perdido numa reinstalação completa.
-  Future<void> _reconcilePlatformFees() async {
-    if (_isReconcilingFees) return;
-    if (_currentUserPubkey == null || _currentUserPubkey!.isEmpty) return;
-    if (AppConfig.platformLightningAddress.isEmpty) return;
-
-    // ANTI RE-PAGAMENTO: só reconcilia DEPOIS que a carteira está pronta e o
-    // acesso ao histórico real foi registrado (guarda anti re-pagamento).
-    if (!PlatformFeeService.hasWalletHistoryFetcher) {
-      broLog('[FeeReconcile] adiado — carteira ainda não pronta (guarda anti re-pagamento)');
-      return;
+  /// v991: quando a ordem foi concluída, para a janela do FeeReconcile.
+  /// `updatedAt` não entra: muda a cada republicação e trazia ordem antiga
+  /// de volta para a janela de 5 dias.
+  static DateTime referenciaDaTaxa(Order order) {
+    var referencia = order.completedAt ?? order.createdAt;
+    for (final chave in const ['completedAt', 'autoPaymentAt']) {
+      final data = DateTime.tryParse(order.metadata?[chave]?.toString() ?? '');
+      if (data != null) {
+        referencia = data;
+        break;
+      }
     }
+    // v992: carimbo "agora" gravado ao redescobrir pagamento antigo não rejuvenesce a ordem.
+    final limite = order.createdAt.add(const Duration(days: 7));
+    return referencia.isAfter(limite) ? limite : referencia;
+  }
 
+  /// Recuperar a confirmação de uma taxa não é iniciar outra cobrança.
+  /// Sem prova por ordem, o estado permanece desconhecido. A primeira
+  /// tentativa continua na finalização, nunca na leitura do histórico.
+  Future<void> _reconcilePlatformFees() async {
+    final owner = _currentUserPubkey;
+    if (_disposed || _isReconcilingFees || owner == null || owner.isEmpty ||
+        AppConfig.platformLightningAddress.isEmpty ||
+        !PlatformFeeService.hasWalletHistoryFetcher) return;
+    final epoch = _receiptSessionEpoch;
     _isReconcilingFees = true;
     try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_disposed || _receiptSessionEpoch != epoch || _currentUserPubkey != owner) return;
       final now = DateTime.now();
-      final pending = _orders.where((order) {
-        // Sou o comprador (quem paga a taxa)?
-        if (order.userPubkey != _currentUserPubkey) return false;
-        final providerId = order.providerId ?? order.metadata?['providerId'] ?? order.metadata?['provider_id'] ?? '';
-        if (providerId.toString().isEmpty || providerId == _currentUserPubkey) return false;
-        // Ordem concluída/liquidada (provedor deve ter sido pago)
-        if (order.status != 'completed' && order.status != 'liquidated') return false;
-        // Confirmar que o provedor foi pago: auto-liquidada exige
-        // autoPaymentCompleted; manual ('completed') só é marcada após pagar.
-        final autoPaid = order.metadata?['autoPaymentCompleted'] == true;
-        final manualCompleted = order.status == 'completed';
-        if (!autoPaid && !manualCompleted) return false;
-        // Filtro SÍNCRONO (sem await): o `where` não aceita async. A verificação
-        // pelo hash da carteira acontece no loop abaixo (async).
-        // Registro local rápido:
-        if (PlatformFeeService.isFeePaid(order.id)) return false;
-        // MIGRAÇÃO: pular as 3 ordens de teste legadas (por prefixo) — foram
-        // re-pagas no debug e não podem ser pagas de novo.
-        if (PlatformFeeService.isLegacyTestOrder(order.id)) return false;
-        // Se a ordem já tem feePaymentHash salvo, trataremos no loop (confirmando
-        // na carteira) — aqui deixamos passar para a checagem async.
-        // Janela de segurança: só ordens dos últimos 5 dias (limita risco de
-        // dupla cobrança se o tracking local foi perdido numa reinstalação).
-        final refStr = order.metadata?['completedAt']?.toString()
-            ?? order.metadata?['autoPaymentAt']?.toString()
-            ?? order.metadata?['updatedAt']?.toString();
-        final ref = refStr != null ? DateTime.tryParse(refStr) : null;
-        final reference = ref ?? order.createdAt;
-        if (now.difference(reference).inDays > 5) return false;
-        return true;
-      }).toList();
-
-      if (pending.isEmpty) return;
-
-      broLog('[FeeReconcile] ${pending.length} ordem(ns) candidatas a taxa pendente');
-      int paidCount = 0;
-      for (final order in pending) {
-        try {
-          final shortId = order.id.substring(0, 8);
-
-          // REGRA DE OURO (anti re-pagamento): na dúvida, NÃO paga.
-          // O FeeReconcile SÓ pode pagar uma taxa se tiver CERTEZA de que ela
-          // nunca foi paga. A única prova confiável que sobrevive à reinstalação
-          // é o feePaymentHash salvo na metadata da ordem + confirmado na carteira.
-          //
-          // - Se TEM feePaymentHash e ele está confirmado na carteira → já pagou → PULA.
-          // - Se TEM feePaymentHash mas NÃO confirmou na carteira → incerto → NÃO paga (pula).
-          // - Se NÃO TEM feePaymentHash (ordem antiga, pré-correção) → não tem como
-          //   provar que não pagou → NÃO paga (pula). Melhor deixar uma taxa antiga
-          //   de 1-2 sats sem regularizar do que re-pagar uma que já foi paga.
-          final savedFeeHash = order.metadata?['feePaymentHash']?.toString() ?? '';
-          if (savedFeeHash.isNotEmpty) {
-            final confirmed = await PlatformFeeService.isFeePaidVerified(order.id, savedFeeHash);
-            broLog('[FeeReconcile] Ordem $shortId: hash salvo, confirmado=$confirmed — pulando (não paga)');
+      Map<String, String> candidates(Set<String> claims) {
+        final byRef = <String, String>{};
+        final duplicates = <String>{};
+        final ids = <String>{};
+        final repeatedIds = <String>{};
+        for (final order in _orders) {
+          if (order.userPubkey != owner || order.id.isEmpty) continue;
+          if (!ids.add(order.id)) repeatedIds.add(order.id);
+          // Somente o identificador financeiro, nunca a associação da UI.
+          final raw = order.metadata?['feePaymentHash'];
+          final remote = Order.validReceiptLink(raw)?.toLowerCase();
+          final local = PlatformFeeService.pendingPrimaryReference(prefs, owner, order.id);
+          if (local != null && raw != null && local != remote) {
+            // Não escolher entre versões conflitantes nem reutilizar as
+            // referências dessas versões para confirmar outra ordem.
+            final invalid = {local, if (remote != null) remote};
+            claims.addAll(invalid);
+            duplicates.addAll(invalid);
             continue;
           }
-          // v747: sem hash NÃO é mais beco sem saída. Ordem completada na
-          // era-hash (>= 15/out, quando o app passou a gravar o hash ao pagar)
-          // e SEM hash = a taxa FALHOU na conclusão e ficaria órfã pra sempre
-          // (caso real 07/11: eb547393 e c705cc55 no iPhone — ~768/~393 sats
-          // nunca enviados, e este reconciliador nunca pagava NADA).
-          // Anti re-pagamento mantido: a CARTEIRA precisa provar que nenhum
-          // envio daquele valor exato aconteceu na janela da conclusão.
-          // (reference não existe no loop — só no filtro síncrono; recalcula)
-          final refStrLoop = order.metadata?['completedAt']?.toString()
-              ?? order.metadata?['autoPaymentAt']?.toString()
-              ?? order.metadata?['updatedAt']?.toString();
-          final refLoop = refStrLoop != null ? DateTime.tryParse(refStrLoop) : null;
-          final reference = refLoop ?? order.createdAt;
-          if (reference.isBefore(DateTime(2026, 10, 15))) {
-            broLog('[FeeReconcile] Ordem $shortId: pré-era-hash — NÃO paga (conservador)');
-            continue;
-          }
-          final baseSats = (order.btcAmount * 100000000).round();
-          if (baseSats <= 0) continue;
-          final feeSatsRaw = (baseSats * AppConfig.platformFeePercent).round();
-          final feeSats = feeSatsRaw < 1 ? 1 : feeSatsRaw;
-          final found = await PlatformFeeService.feeFoundInWallet(feeSats: feeSats, reference: reference);
-          if (found) {
-            broLog('[FeeReconcile] Ordem $shortId: taxa de $feeSats sats consta na carteira — marcando paga');
-            await PlatformFeeService.markFeePaidLocal(order.id);
-            continue;
-          }
-          broLog('[FeeReconcile] Ordem $shortId: taxa de $feeSats sats NUNCA saiu — pagando agora');
-          // v874: RASTREABILIDADE — registra a origem da taxa antes de pagar.
-          // Sem isso nao da para saber qual ordem gerou um recebimento.
-          broLog('[FEE-TRACE] reconcile order=${order.id} amount=$baseSats '
-              'fee=$feeSats ref=${reference.toIso8601String()}');
-          final ok = await PlatformFeeService.sendPlatformFee(orderId: order.id, totalSats: baseSats);
-          if (ok) paidCount++;
-          continue;
-        } catch (e) {
-          broLog('[FeeReconcile] Erro na ordem ${order.id.substring(0, 8)}: $e');
+          final ref = remote ?? local;
+          if (ref == null) continue;
+          if (!claims.add(ref)) duplicates.add(ref);
+          final provider = order.providerId ?? order.metadata?['providerId'] ??
+              order.metadata?['provider_id'] ?? '';
+          if (provider.toString().isEmpty || provider == owner) continue;
+          if (order.status != 'completed' && !(order.status == 'liquidated' &&
+              order.metadata?['autoPaymentCompleted'] == true)) continue;
+          if (PlatformFeeService.isFeePaid(order.id) ||
+              PlatformFeeService.isLegacyTestOrder(order.id) ||
+              now.difference(referenciaDaTaxa(order)) > const Duration(days: 5)) continue;
+          byRef[ref] = order.id;
         }
+        byRef.removeWhere((ref, id) => duplicates.contains(ref) || repeatedIds.contains(id));
+        return byRef;
       }
-      if (paidCount == 0) {
-        broLog('[FeeReconcile] nenhuma taxa paga neste ciclo (todas puladas por segurança)');
-      }
-    } catch (e) {
-      broLog('[FeeReconcile] Erro geral: $e');
+      // Mesmo a ordem já baixada pode reivindicar outro identificador da
+      // mesma saída (hash e id nativo). Não oferecê-la a uma segunda ordem.
+      final claims = <String>{};
+      final before = candidates(claims);
+      if (before.isEmpty) return;
+      final settled = await PlatformFeeService.settledFeeReferences(claims);
+      if (settled.isEmpty || _disposed || _receiptSessionEpoch != epoch ||
+          _currentUserPubkey != owner) return;
+      final currentClaims = <String>{};
+      final current = candidates(currentClaims);
+      if (currentClaims.length != claims.length || !claims.containsAll(currentClaims)) return;
+      await PlatformFeeService.rememberConfirmedFees([
+        for (final ref in settled)
+          if (before.containsKey(ref) && before[ref] == current[ref]) before[ref]!,
+      ]);
+    } catch (_) {
+      // Sem transação confirmada nesta leitura; nada a cobrar.
     } finally {
       _isReconcilingFees = false;
     }
   }
+
+  @visibleForTesting
+  Future<void> debugReconcileFeesForTest() => _reconcilePlatformFees();
 
   /// v133: Renova invoices para ordens liquidadas onde EU sou o PROVEDOR
   /// Gera nova invoice e publica no Nostr para o usu�rio poder pagar
@@ -5404,6 +7075,8 @@ class OrderProvider with ChangeNotifier {
 
   // Clear orders from memory only (for logout - keeps data in storage)
   Future<void> clearAllOrders() async {
+    // v983: flush antes de zerar a pubkey (ver clearOrders).
+    await _flushSave();
     _orders = [];
     _availableOrdersForProvider = [];  // Limpar tamb�?©m lista de dispon�?­veis
     _currentOrder = null;
@@ -5773,7 +7446,31 @@ class OrderProvider with ChangeNotifier {
   /// Buscar hist�?³rico de ordens do usu�?¡rio atual do Nostr
   /// PERFORMANCE: Throttled â�?��?� ignora chamadas se sync j�?¡ em andamento ou muito recente
   /// [force] = true bypassa cooldown (para a�?§�?µes expl�?­citas do usu�?¡rio)
-  Future<void> syncOrdersFromNostr({bool force = false}) async {
+  /// [invalidateCache] = true so no pull-to-refresh explicito (v983 [P6]).
+  /// Push e sync automatico NAO zeram o cache de status: o cache de 40 s
+  /// existia mas era invalidado em 203 de 205 buscas.
+  /// v983 [F3]: cronometra uma rotina de manutencao (diagnostico).
+  Future<void> _cronV983(String nome, Future<void> Function() fn) async {
+    if (!NostrOrderService.debugPerfLogForV983) return fn();
+    final sw = Stopwatch()..start();
+    try {
+      await fn();
+    } finally {
+      sw.stop();
+      broLog('[PERF-MAINT] $nome=${sw.elapsedMilliseconds}ms');
+    }
+  }
+
+  Future<void> syncOrdersFromNostr({
+    bool force = false,
+    bool invalidateCache = false,
+    // v1003: `false` = se já houver sync em andamento, NÃO agendar o re-run
+    // do v806. Só o polling de 15 s da tela da ordem usa: o sync do iPhone
+    // leva 12-24 s, então cada polling caía no meio de um sync e o re-run
+    // imediato emendava os syncs sem parar enquanto a tela ficava aberta
+    // (09/12: 94 re-runs em 30 min). Gatilhos RT/FCM continuam agendando.
+    bool queueIfBusy = true,
+  }) async {
     // PERFORMANCE: N�?£o sincronizar se j�?¡ tem sync em andamento
     // v259: Detectar lock stale (sync travou e nunca liberou o lock)
     if (_isSyncingUser) {
@@ -5787,13 +7484,13 @@ class OrderProvider with ChangeNotifier {
           broLog('syncOrdersFromNostr: sync em andamento (${elapsed}s), ignorando');
           // v806: em vez de descartar, agendar re-execução ao final do sync atual.
           // Evento RT/FCM (comprovante, aceite) não pode ser engolido.
-          _userSyncQueued = true;
+          if (queueIfBusy) _userSyncQueued = true;
           return;
         }
       } else {
         broLog('syncOrdersFromNostr: sync em andamento, ignorando');
         // v806: idem — agendar re-execução ao final do sync atual.
-        _userSyncQueued = true;
+        if (queueIfBusy) _userSyncQueued = true;
         return;
       }
     }
@@ -5822,7 +7519,16 @@ class OrderProvider with ChangeNotifier {
     
     // v507: When force=true (push notification or pull-to-refresh),
     // invalidate the relay status cache so we get fresh data
-    if (force) {
+    //
+    // v983 [P6]: SO no pull-to-refresh explicito.
+    //
+    // O auditor mediu 203 invalidacoes em 205 buscas: o cache de 40 s nunca
+    // servia. Todo push (aceite, comprovante, race_lost, proof_ready) chamava
+    // `force: true` e zerava o cache, forcando a busca geral de 8 MB de novo.
+    //
+    // Push agora usa a busca DIRECIONADA da ordem do push (`#d`), que ja
+    // existe. O cache so cai quando o usuario pede do zero.
+    if (force && invalidateCache) {
       _nostrOrderService.invalidateStatusCache();
     }
     
@@ -5835,9 +7541,26 @@ class OrderProvider with ChangeNotifier {
       // dispara em PARALELO com a fase pesada abaixo. Antes era sequencial:
       // fase pesada (13s em PC, 30-60s+ em celular comum) e SÓ DEPOIS o
       // mirado (~8s). Qualquer interrupção no meio = passe inteiro perdido.
+      //
+      // v989: sync que começa DURANTE a leitura do disco (a Home chama aos
+      // ~1,6 s; o disco termina depois) rodava com a lista VAZIA: buscava
+      // status de 0 ordens, e o sync do `loadOrdersForUser` ficava na fila
+      // até este acabar (busca fria de ~30 s). Primeiro sync com dados no
+      // aparelho (988): +64 s. Agora espera a leitura e segue com as ordens.
+      final leituraDoDisco = _bootLoadFuture;
+      if (_discoCarregando && leituraDoDisco != null) {
+        broLog('v989: sync esperando a leitura do disco');
+        try {
+          await leituraDoDisco.timeout(const Duration(seconds: 10));
+        } catch (_) {}
+      }
+      final idsDoSync = _computeSyncOrderIdsForV809();
+      debugOnSyncOrderIdsForV989?.call(idsDoSync);
       final orderUpdatesFutureV820c = _nostrOrderService.fetchOrderUpdatesForUser(
         _currentUserPubkey!,
-        orderIds: _computeSyncOrderIdsForV809(),
+        orderIds: idsDoSync,
+        // v983 [F2a]: terminais com comprovante guardado saem do `#d`.
+        idsResolvidosParaD: _computeIdsResolvidosParaD(),
       );
 
       const terminalOnly = ['completed', 'cancelled', 'liquidated'];
@@ -6021,9 +7744,34 @@ class OrderProvider with ChangeNotifier {
           final existing = _orders[existingIndex];
           final newStatus = update['status'] as String;
           final newProviderId = update['providerId'] as String?;
+          // v999: troca de providerId SÓ com autoridade (ver
+          // trocaDeProvedorAutorizada). Calculada uma vez e usada nos dois
+          // caminhos abaixo e no copyWith final.
+          final trocaProvedor = trocaDeProvedorAutorizada(existing, update);
           
           // PROTE�?�?��?�?O CR�?TICA: Status finais NUNCA podem regredir
           // Isso evita que 'completed' volte para 'awaiting_confirmation'
+            // v936: 'disputed' FORA daqui. Disputa ABERTA nao e status final ?
+            // ela ainda vai ser resolvida. Com 'disputed' nesta lista, a ordem
+            // caia no caminho abaixo, que troca providerId SEM a checagem de
+            // autoridade da v812 (so respeita a trava de ouro). Era a protecao
+
+            // A entrada veio da premissa da v893, que foi revertida no v935.
+          // v962b: 'disputed' NAO reabre ordem cancelada PELA MEDIACAO.
+          // Aqui a ordem esta disponivel, entao da para ver o metadata.
+          // Cancelamento MANUAL do comprador continua aceitando a disputa
+          // (caso de dinheiro apontado pelo auditor).
+          //
+          // v964: a decisao vive em `_blocksDisputedOverResolvedCancel` e o
+          // caminho de producao passa por ela. O auditor provou (M1) que
+          // tirar esta chamada nao fazia teste nenhum falhar.
+          if (_blocksDisputedOverResolvedCancel(existing, newStatus)) {
+            broLog('[v962b] disputed ignorado para '
+                '${orderId.length >= 8 ? orderId.substring(0, 8) : orderId} '
+                '? cancelada pela mediacao');
+            continue;
+          }
+
           const protectedStatuses = ['completed', 'cancelled', 'liquidated'];
           if (protectedStatuses.contains(existing.status) && !_isStatusMoreRecent(newStatus, existing.status)) {
             // v809: o 30081 (comprovante) pode chegar DEPOIS do 30080 (completed).
@@ -6032,60 +7780,55 @@ class OrderProvider with ChangeNotifier {
             // Aplicar SÓ o metadata do proof (mesmo padrão v806 proof-only),
             // sem tocar em status/providerId. Lógica extraída p/
             // _applyTerminalProofOnly (testável via debugApplyTerminalProofForV809).
+            final antesDaProva = _orders[existingIndex];
             if (_applyTerminalProofOnly(existingIndex, update)) {
-              statusUpdated++;
+              // v1000: só conta (e acorda a UI) se a ordem mudou de fato.
+              if (!identical(_orders[existingIndex], antesDaProva)) {
+                statusUpdated++;
+              }
               continue;
             }
             // Apenas atualizar providerId se necessário, sem mudar status
             // v798: trava de ouro — com prova do canônico recebida, providerId
             // está congelado; update do Nostr não pode re-corromper.
-            final locked = existing.metadata?['billcode_locked'] == true;
-            if (newProviderId != null &&
-                newProviderId != existing.providerId &&
-                !locked) {
+            // v999: e só com AUTORIDADE. Este caminho trocava sem checar nada:
+
+
+            // espalhou o provedor errado.
+            if (trocaProvedor) {
               _orders[existingIndex] = existing.copyWith(
                 providerId: newProviderId,
               );
             } else if (newProviderId != null &&
-                newProviderId != existing.providerId &&
-                locked) {
-              broLog('🔒 v798: providerId de ${existing.id.substring(0, 8)} BLOQUEADO pela trava de ouro (update do Nostr ignorado).');
+                newProviderId != existing.providerId) {
+              final autor = update['eventAuthorPubkey'] as String? ?? '?';
+              broLog('🛡️ v999: providerId de ${existing.id.substring(0, 8)} mantido — '
+                  '${newProviderId.length >= 8 ? newProviderId.substring(0, 8) : newProviderId} '
+                  'veio de ${autor.length >= 8 ? autor.substring(0, 8) : autor} sem autoridade'
+                  '${existing.metadata?['billcode_locked'] == true ? ' (trava de ouro)' : ''}.');
             }
             continue;
           }
           
           // SEMPRE atualizar providerId se vier do Nostr e for diferente
           // v798: exceto com trava de ouro ativa — providerId congelado.
+          // v812: troca de providerId só com AUTORIDADE — sem isso, o update
+          // auto-atribuído do PERDEDOR da corrida (accepted providerId=si)
+          // roubava a referência local e o complete do pagador real virava
+
+          // sempre autorizado.
+          // v999: a regra mora em trocaDeProvedorAutorizada. Status terminal
+          // sozinho deixou de ser autoridade (qualquer provedor publica um) e
+          // "prova" passou a exigir que o NOVO provedor seja o autor dela.
           bool needsUpdate = false;
           if (newProviderId != null && newProviderId != existing.providerId) {
-            if (existing.metadata?['billcode_locked'] == true) {
-              broLog('🔒 v798: troca de providerId de ${existing.id.substring(0, 8)} BLOQUEADA pela trava de ouro (${(newProviderId).substring(0, 8)} ignorado).');
+            if (trocaProvedor) {
+              needsUpdate = true;
+            } else if (existing.metadata?['billcode_locked'] == true) {
+              broLog('🔒 v798: troca de providerId de ${existing.id.substring(0, 8)} BLOQUEADA pela trava de ouro (${newProviderId.length >= 8 ? newProviderId.substring(0, 8) : newProviderId} ignorado).');
             } else {
-              // v812: troca de providerId só com AUTORIDADE — prova de trabalho
-              // (comprovante no update), autor = dono da ordem, autor =
-              // provedor atual, ou status terminal (resolução de disputa).
-              // Sem isso, o update auto-atribuído do PERDEDOR da corrida
-              // (accepted providerId=si) roubava a referência local e o
-              // complete do pagador real virava órfão (incidente ac6ae697,
-              // 16/11 — travada em "Bro encontrado" com prova no relay).
-              // v815b: PRIMEIRO PREENCHIMENTO sempre autorizado (providerId
-              // vazio ← aceite) — sem isso a ordem nunca avançava pra
-              // "aguardando Bro" (regressão minha do v812, pega pela Carol:
-              // "antes mudava sozinha, não importa o tempo").
               final author = update['eventAuthorPubkey'] as String?;
-              final hasProof = update['proofImage'] != null || update['proofImage_nip44'] != null;
-              final isTerminal = newStatus == 'completed' || newStatus == 'cancelled' || newStatus == 'liquidated';
-              final isFirstFill = existing.providerId == null || existing.providerId!.isEmpty;
-              final authoritative = isFirstFill ||
-                  hasProof ||
-                  (author != null && author == existing.userPubkey) ||
-                  (author != null && author == existing.providerId) ||
-                  isTerminal;
-              if (authoritative) {
-                needsUpdate = true;
-              } else {
-                broLog('🛡️ v812: providerId de ${existing.id.substring(0, 8)} NÃO trocado por ${newProviderId.substring(0, 8)} — update sem autoridade (autor ${author?.substring(0, 8) ?? "?"}, sem prova, não-terminal).');
-              }
+              broLog('🛡️ v812: providerId de ${existing.id.substring(0, 8)} NÃO trocado por ${newProviderId.length >= 8 ? newProviderId.substring(0, 8) : newProviderId} — update sem autoridade (autor ${author != null && author.length >= 8 ? author.substring(0, 8) : "?"}).');
             }
           }
           
@@ -6128,6 +7871,17 @@ class OrderProvider with ChangeNotifier {
                 needsUpdate = true;
                 broLog('📥 v806: update só-de-comprovante para ${existing.id.substring(0, 8)} — aplicando proof sem mudança de status');
               }
+              // v1007: invoice NOVA do provedor (invoice_refresh) precisa ser
+              // aplicada mesmo com o comprovante já decifrado. Antes o sync
+              // descartava e o comprador pagava a invoice antiga (expirada).
+              final novaInvoice = update['providerInvoice'] as String?;
+              final invoiceAtual = existing.metadata?['providerInvoice'] as String?;
+              if (novaInvoice != null &&
+                  novaInvoice.isNotEmpty &&
+                  novaInvoice != invoiceAtual) {
+                needsUpdate = true;
+                broLog('🔄 v1007: invoice atualizada para ${existing.id.substring(0, 8)} — aplicando sem mudança de status');
+              }
             }
           }
           
@@ -6156,19 +7910,53 @@ class OrderProvider with ChangeNotifier {
               final senderPubkey = update['eventAuthorPubkey'] as String? ?? update['providerId'] as String?;
               
               // Tentar descriptografar NIP-44 on-the-fly
+              //
+              // v983 [CPU]: com cache por (ordem, texto cifrado) e trava de
+              // destinatário.
+              //
+              // O auditor mediu 171 descriptografias/h contra 1/h no v982, e
+              // 86 falhas/h. Cada NIP-44 custa ~90 ms no isolate da UI. As
+              // falhas eram ordens onde EU não sou o destinatário: o
+              // ciphertext é NIP-44 entre comprador e provedor, e tentar
+              // decifrar com a minha chave sempre falha.
               String? decryptedProofImage;
               if (proofImageNip44 != null && proofImageNip44.isNotEmpty) {
                 final privateKey = _nostrService.privateKey;
-                if (privateKey != null && senderPubkey != null) {
-                  try {
-                    decryptedProofImage = _nostrOrderService.decryptNip44(
-                      proofImageNip44, privateKey, senderPubkey,
-                    );
-                    broLog('🔓 syncOrdersFromNostr: proofImage descriptografado para ${existing.id.substring(0, 8)}');
-                    // v406: Salvar no cache write-once para NUNCA perder
-                    cacheProofImage(existing.id, decryptedProofImage!);
-                  } catch (e) {
-                    broLog('⚠️ syncOrdersFromNostr: falha ao descriptografar proofImage: $e');
+                final eu = _currentUserPubkey;
+                // Só tento se sou parte da ordem (comprador ou provedor).
+                final souParte = eu != null &&
+                    (existing.userPubkey == eu ||
+                        existing.providerId == eu ||
+                        senderPubkey == eu);
+                if (privateKey != null && senderPubkey != null && souParte) {
+                  // v983 [MEM]: hash do ciphertext na chave. A chave crua
+                  // tinha ~90 KB (o ciphertext inteiro) x 200 entradas.
+                  final cacheKey =
+                      '${existing.id}|${proofImageNip44.hashCode}';
+                  final doCache = _proofDecryptCache[cacheKey];
+                  if (doCache != null) {
+                    decryptedProofImage = doCache;
+                  } else {
+                    try {
+                      decryptedProofImage = _nostrOrderService.decryptNip44(
+                        proofImageNip44, privateKey, senderPubkey,
+                      );
+                      broLog('🔓 syncOrdersFromNostr: proofImage descriptografado para ${existing.id.substring(0, 8)}');
+                      _proofDecryptCache[cacheKey] = decryptedProofImage;
+                      if (_proofDecryptCache.length > 200) {
+                        _proofDecryptCache.remove(_proofDecryptCache.keys.first);
+                      }
+                      // v406: Salvar no cache write-once para NUNCA perder
+                      cacheProofImage(existing.id, decryptedProofImage!);
+                    } catch (e) {
+                      // Falhou: guardar o fracasso para não tentar de novo
+                      // a cada ciclo (eram 86 falhas/h).
+                      _proofDecryptCache[cacheKey] = '';
+                      broLog('⚠️ syncOrdersFromNostr: falha ao descriptografar proofImage: $e');
+                    }
+                  }
+                  if (decryptedProofImage != null && decryptedProofImage.isEmpty) {
+                    decryptedProofImage = null;
                   }
                 }
               }
@@ -6215,7 +8003,12 @@ class OrderProvider with ChangeNotifier {
               // 5095634d, 14/11: republish pro perdedor 74min depois do
               // complete re-corrompeu tudo). O lock grava QUEM é o canônico;
               // todos os pontos de entrega/troca checam esta flag.
-              final lockAuthor = update['eventAuthorPubkey'] as String? ?? newProviderId ?? '';
+              // v999: o autor DA PROVA (o evento mais novo pode ser de um
+              // perdedor carregando o comprovante acumulado do canônico).
+              // billcode_locked_to só aparece em log, mas é o que se lê num
+              // diagnóstico — não pode apontar o provedor errado.
+              final lockAuthor = update['proofAuthorPubkey'] as String? ??
+                  update['eventAuthorPubkey'] as String? ?? newProviderId ?? '';
               if (lockAuthor.isNotEmpty &&
                   (existing.status == 'accepted' || existing.status == 'awaiting_confirmation')) {
                 updatedMetadata['billcode_locked'] = true;
@@ -6234,9 +8027,11 @@ class OrderProvider with ChangeNotifier {
               status: isStatusAdvancing ? statusToUse : existing.status,
               // v798: trava de ouro — providerId congelado quando o lock existe
               // (o lock é gravado com o autor da prova, que é o canônico).
-              providerId: (existing.metadata?['billcode_locked'] == true)
-                  ? existing.providerId
-                  : (newProviderId ?? existing.providerId),
+              // v999: e só troca com autoridade. Antes, um update sem
+              // autoridade que avançava o STATUS (ou trazia o comprovante
+              // acumulado) trocava o providerId aqui mesmo, por fora da
+              // checagem do v812.
+              providerId: trocaProvedor ? newProviderId : existing.providerId,
               metadata: updatedMetadata,
             );
             // v406: Cache proof após Phase 2 update
@@ -6422,104 +8217,135 @@ class OrderProvider with ChangeNotifier {
       }
 
       // v699: marcar corridas perdidas (tira ordem fantasma das Minhas)
+      // v983 [F3]: medir cada rotina (a rajada de ~4 s depois do
+      // `[ReconcilePay] rodou`).
+      final swLost = Stopwatch()..start();
       _markLostRaces();
+      swLost.stop();
 
-      // v716: curar providerId corrompido por aceite tardio (pré-v714)
+      // v716: curar providerId corrompido por aceite tardio (pre-v714)
+      final swHeal = Stopwatch()..start();
       _healProviderIdFromProof();
-      
-      // v622: Reconciliar taxas da plataforma que ficaram para trás
-      await _reconcilePlatformFees();
-      
-      // v133: Renovar invoices para ordens liquidadas (provider side)
-      await _renewInvoicesForLiquidatedAsProvider();
-      
-      // v253: AUTO-REPAIR: Tambem reparar no sync do usuario
-      // v259: Timeout global no auto-repair para nao travar sync
-      try {
-        await _autoRepairMissingOrderEvents(
-          allPendingOrders: <Order>[],
-          userOrders: nostrOrders,
-          providerOrders: <Order>[],
-        ).timeout(const Duration(seconds: 30), onTimeout: () {
-          broLog('v259: AUTO-REPAIR timeout (30s) no user sync - continuando');
-        });
-      } catch (e) {
-        broLog('v259: AUTO-REPAIR exception no user sync: $e');
+      swHeal.stop();
+
+      if (NostrOrderService.debugPerfLogForV983) {
+        broLog('[PERF-MAINT] _markLostRaces=${swLost.elapsedMilliseconds}ms '
+            '_healProviderIdFromProof=${swHeal.elapsedMilliseconds}ms');
       }
       
-      // v257/v259: Corrigir ordens com userPubkey corrompido (com timeout)
-      try {
-        await _fixCorruptedUserPubkeys().timeout(const Duration(seconds: 20), onTimeout: () {
-          broLog('v259: _fixCorruptedUserPubkeys timeout (20s) no user sync');
-        });
-      } catch (e) {
-        broLog('v259: _fixCorruptedUserPubkeys exception: $e');
-      }
-      
-      // v437: Re-publicar ordens pending que falharam na publicação inicial
-      try {
-        await _republishUnpublishedPendingOrders().timeout(
-          const Duration(seconds: 30),
-          onTimeout: () {
-            broLog('⏱️ _republishUnpublishedPendingOrders timeout (30s)');
-          },
-        );
-      } catch (e) {
-        broLog('⚠️ _republishUnpublishedPendingOrders exception: $e');
-      }
-      
-      // v436: Re-publicar confirmações de ordens completed que não chegaram ao relay
-      // Caso o pagamento Lightning tenha sido feito mas o publish Nostr falhou,
-      // essa etapa garante que o provedor receba a notificação no próximo sync
-      try {
-        await _republishUnconfirmedCompletions().timeout(
-          const Duration(seconds: 15),
-          onTimeout: () {
-            broLog('⏱️ _republishUnconfirmedCompletions timeout (15s)');
-          },
-        );
-      } catch (e) {
-        broLog('⚠️ _republishUnconfirmedCompletions exception: $e');
-      }
-      
-      // v437: Responder a nudges do provider (re-publicar completed se existir localmente)
-      try {
-        await _handleIncomingRepublishRequests().timeout(
-          const Duration(seconds: 15),
-          onTimeout: () {
-            broLog('⏱️ _handleIncomingRepublishRequests timeout (15s)');
-          },
-        );
-      } catch (e) {
-        broLog('⚠️ _handleIncomingRepublishRequests exception: $e');
-      }
-      
-      // v437: Provider auto-nudge — pedir republish para ordens presas
-      try {
-        await _autoNudgeStuckOrders().timeout(
-          const Duration(seconds: 15),
-          onTimeout: () {
-            broLog('⏱️ _autoNudgeStuckOrders timeout (15s)');
-          },
-        );
-      } catch (e) {
-        broLog('⚠️ _autoNudgeStuckOrders exception: $e');
+      // v957 [PERF]: manutencao em PARALELO.
+      //
+      // Antes eram 20 awaits SEQUENCIAIS com timeouts que somavam ~4 min no
+      // pior caso (90+30+20+30+15+15+15+10). O usuario via "Sincronizando"
+
+      // provedor aceitou 37s antes).
+      //
+      // As operacoes abaixo sao INDEPENDENTES entre si. Rodar em paralelo
+      // corta o tempo para o MAIOR delas, nao a soma.
+      //
+      // NAO entram aqui as de DINHEIRO (_checkAutoLiquidation,
+      // _autoPayLiquidatedOrders, _autoPayDispute*, _reconcileCompletedUnpaid)
+      // - essas continuam sequenciais acima.
+      // v960: _reconcilePlatformFees e de DINHEIRO (paga a taxa da
+      // plataforma), entao NAO entra no grupo paralelo junto com as outras
+      // rotinas de dinheiro. Mas tambem nao pode rodar ANTES do grupo: ela
+      // tem um laco sequencial com 4 awaits por ordem, e somar o tempo dela
+      // ao do grupo traria de volta o "Sincronizando" longo do v957.
+      //
+      // Solucao: disparar o grupo de manutencao primeiro e rodar a rotina de
+      // dinheiro em paralelo COM ELE (sao independentes entre si).
+      final swMaint = Stopwatch()..start();
+      final manutencao = Future.wait([
+        _cronV983('_renewInvoices', () => _renewInvoicesForLiquidatedAsProvider()).catchError((e) {
+          broLog('sync: _renewInvoices falhou: $e');
+        }),
+        _cronV983('_autoRepairMissingOrderEvents', () =>
+            _autoRepairMissingOrderEvents(
+              allPendingOrders: <Order>[],
+              userOrders: nostrOrders,
+              providerOrders: <Order>[],
+            )).timeout(const Duration(seconds: 30), onTimeout: () {
+          broLog('v259: AUTO-REPAIR timeout (30s)');
+        }).catchError((e) {
+          broLog('v259: AUTO-REPAIR exception: $e');
+        }),
+        _cronV983('_fixCorruptedUserPubkeys', () => _fixCorruptedUserPubkeys())
+            .timeout(const Duration(seconds: 20), onTimeout: () {
+          broLog('v259: _fixCorruptedUserPubkeys timeout (20s)');
+        }).catchError((e) {
+          broLog('v259: _fixCorruptedUserPubkeys exception: $e');
+        }),
+        _cronV983('_republishUnpublished', () => _republishUnpublishedPendingOrders())
+            .timeout(const Duration(seconds: 30), onTimeout: () {
+          broLog('_republishUnpublishedPendingOrders timeout (30s)');
+        }).catchError((e) {
+          broLog('_republishUnpublishedPendingOrders exception: $e');
+        }),
+        _cronV983('_republishUnconfirmed', () => _republishUnconfirmedCompletions())
+            .timeout(const Duration(seconds: 15), onTimeout: () {
+          broLog('_republishUnconfirmedCompletions timeout (15s)');
+        }).catchError((e) {
+          broLog('_republishUnconfirmedCompletions exception: $e');
+        }),
+        _cronV983('_curarProvedor', () => _curarProvedorPeloPagamento())
+            .timeout(const Duration(seconds: 30), onTimeout: () {
+          broLog('v1003: _curarProvedorPeloPagamento timeout (30s)');
+        }).catchError((e) {
+          broLog('v1003: _curarProvedorPeloPagamento exception: $e');
+        }),
+        _cronV983('_limparMetadata', () => _limparMetadataPublicado())
+            .timeout(const Duration(seconds: 30), onTimeout: () {
+          broLog('v1003: _limparMetadataPublicado timeout (30s)');
+        }).catchError((e) {
+          broLog('v1003: _limparMetadataPublicado exception: $e');
+        }),
+        _cronV983('_handleRepublishReq', () => _handleIncomingRepublishRequests())
+            .timeout(const Duration(seconds: 15), onTimeout: () {
+          broLog('_handleIncomingRepublishRequests timeout (15s)');
+        }).catchError((e) {
+          broLog('_handleIncomingRepublishRequests exception: $e');
+        }),
+        _autoNudgeStuckOrders()
+            .timeout(const Duration(seconds: 15), onTimeout: () {
+          broLog('_autoNudgeStuckOrders timeout (15s)');
+        }).catchError((e) {
+          broLog('_autoNudgeStuckOrders exception: $e');
+        }),
+        _autoNudgeMissingBillCode()
+            .timeout(const Duration(seconds: 10), onTimeout: () {
+          broLog('_autoNudgeMissingBillCode timeout (10s)');
+        }).catchError((e) {
+          broLog('_autoNudgeMissingBillCode exception: $e');
+        }),
+      ]);
+
+      // v1000: rotinas que buscam nos relays mas NÃO seguram o sync (o
+      // "Sincronizando" longo do v957). Cada uma tem trava própria contra
+      // execução dupla e relê a ordem depois de cada espera.
+      // 1. Ordem presa em status de build de teste (R3) que o próprio
+      //    comprador já concluiu.
+      unawaited(_recuperarOrdensComStatusLegado().catchError((Object e) {
+        broLog('v1000: recuperação de status legado exception: $e');
+      }));
+      // 2. Provedor reenvia o próprio comprovante que sumiu dos relays.
+      unawaited(_reenviarComprovantesSumidos().catchError((Object e) {
+        broLog('v1000: reenvio de comprovante exception: $e');
+      }));
+
+      // v960: a rotina de dinheiro roda em paralelo com a manutencao, mas
+      // esperamos as duas antes de seguir. Se ela falhar, nao derruba o sync.
+      await Future.wait([
+        manutencao,
+        _reconcilePlatformFees().catchError((e) {
+          broLog('sync: _reconcilePlatformFees falhou: $e');
+        }),
+      ]);
+      swMaint.stop();
+      if (NostrOrderService.debugPerfLogForV983) {
+        broLog('[PERF-MAINT] grupo paralelo + taxa = '
+            '${swMaint.elapsedMilliseconds}ms');
       }
 
-      // v582: Provider auto-nudge para billCode AUSENTE. Distinto do nudge
-      // de awaiting_confirmation: aqui o provedor acabou de aceitar e ainda
-      // não recebeu o billCode encriptado (status=accepted, billCode vazio).
-      // Sem isso, se o accept_relay push falhar, o provedor fica preso em
-      // "Obtendo dados de pagamento..." indefinidamente.
-      try {
-        await _autoNudgeMissingBillCode().timeout(
-          const Duration(seconds: 10),
-          onTimeout: () => broLog('⏱️ _autoNudgeMissingBillCode timeout (10s)'),
-        );
-      } catch (e) {
-        broLog('⚠️ _autoNudgeMissingBillCode exception: $e');
-      }
-      
       // Ordenar por data (mais recente primeiro)
       _orders.sort((a, b) => b.createdAt.compareTo(a.createdAt));
       
@@ -6553,6 +8379,95 @@ class OrderProvider with ChangeNotifier {
     if (_currentUserPubkey != null && _currentUserPubkey!.isNotEmpty) {
       final me = _currentUserPubkey!;
       unawaited(_removeGhostsAgainstNostr(me));
+    }
+  }
+
+  /// v983 [P5]: insere uma ORDEM NOVA recebida em tempo real (kind 30078).
+  ///
+  /// ## Por que isto existe
+  ///
+  /// O [RT] assinava só `#p`/`authors` = eu, então ordem nova de outro
+  /// usuário só aparecia no próximo poll. A lista de Disponíveis esperava
+
+  /// perdia a corrida com o app aberto.
+  ///
+  /// Aqui validamos o evento e inserimos direto na lista — SEM sync.
+  ///
+  /// Validações (todas obrigatórias):
+  /// - não é minha ordem;
+  /// - status `pending` ou `payment_received`;
+  /// - valor > 0;
+  /// - não está na blocklist;
+  /// - não está já na lista (dedup por id).
+  void onRealtimeNewOrder(Map<String, dynamic> event) {
+    try {
+      final content = jsonDecode(event['content'] as String) as Map<String, dynamic>;
+      if (content['type'] != 'bro_order') return;
+
+      final orderId = content['orderId']?.toString() ?? '';
+      if (orderId.isEmpty) return;
+
+      // v983 [SEGURANÇA]: mesmas regras do caminho normal (eventToOrder).
+      //
+      // 1. O SIGNER é o dono. `content.userPubkey` é texto livre e pode
+      //    ser forjado; se declarar outro dono, rejeita (v565, ~L2528).
+      final signer = event['pubkey']?.toString() ?? '';
+      if (signer.isEmpty) return;
+      final claimed = content['userPubkey']?.toString() ?? '';
+      if (claimed.isNotEmpty && claimed != signer) {
+        broLog('🚫 v983 [RT]: spoofed 30078 rejeitado — '
+            'signer=${signer.length >= 8 ? signer.substring(0, 8) : signer} '
+            'claim=${claimed.length >= 8 ? claimed.substring(0, 8) : claimed}');
+        return;
+      }
+      final userPubkey = signer;
+
+      // 2. Não é minha ordem (eu não aceito a própria ordem — v770).
+      if (userPubkey == _currentUserPubkey) return;
+
+      final status = content['status']?.toString() ?? 'pending';
+      if (status != 'pending' && status != 'payment_received') return;
+
+      final amount = (content['amount'] as num?)?.toDouble() ?? 0;
+      if (amount <= 0) return;
+
+      // 3. Ordem pending com mais de 7 dias não entra (mesmo `maxOrderAge`
+      //    do fetchPendingOrders, ~L3945). Republicação de ordem velha
+      //    não pode reaparecer em Disponíveis.
+      final criadaEm = DateTime.tryParse(content['createdAt']?.toString() ?? '') ??
+          DateTime.now();
+      if (status == 'pending' &&
+          DateTime.now().difference(criadaEm) > const Duration(days: 7)) {
+        broLog('⏰ v983 [RT]: ordem ${orderId.substring(0, 8)} expirada '
+            '(${DateTime.now().difference(criadaEm).inDays} dias) — não entra');
+        return;
+      }
+
+      if (_nostrOrderService.isOrderBlocklisted(orderId)) return;
+      if (_availableOrdersForProvider.any((o) => o.id == orderId)) return;
+      if (_orders.any((o) => o.id == orderId)) return;
+
+      final order = Order(
+        id: orderId,
+        billType: content['billType']?.toString() ?? 'pix',
+        billCode: content['billCode']?.toString() ?? '',
+        amount: amount,
+        btcAmount: (content['btcAmount'] as num?)?.toDouble() ?? 0,
+        btcPrice: (content['btcPrice'] as num?)?.toDouble() ?? 0,
+        providerFee: (content['providerFee'] as num?)?.toDouble() ?? 0,
+        platformFee: (content['platformFee'] as num?)?.toDouble() ?? 0,
+        total: (content['total'] as num?)?.toDouble() ?? amount,
+        status: status,
+        createdAt: criadaEm,
+        userPubkey: userPubkey,
+        eventId: event['id']?.toString(),
+      );
+
+      _availableOrdersForProvider.insert(0, order);
+      broLog('⚡ v983 [RT]: ordem nova ${orderId.substring(0, 8)} inserida em Disponíveis (sem sync)');
+      notifyListeners();
+    } catch (e) {
+      broLog('v983 [RT]: falha ao inserir ordem nova: $e');
     }
   }
 
@@ -6684,6 +8599,10 @@ class OrderProvider with ChangeNotifier {
 
   /// v437: Customer auto-respond — detecta bro_republish_request do provider
   /// e re-publica o completed para ordens que já estão completed localmente.
+  @visibleForTesting
+  Future<void> debugHandleRepublishRequestsForV1004() =>
+      _handleIncomingRepublishRequests();
+
   Future<void> _handleIncomingRepublishRequests() async {
     final requests = _nostrOrderService.pendingRepublishRequests;
     if (requests.isEmpty) return;
@@ -6721,6 +8640,9 @@ class OrderProvider with ChangeNotifier {
       final reqAuthor = _nostrOrderService.pendingRepublishRequestAuthors[orderId];
       if (reqAuthor == null || reqAuthor != order.providerId) {
         broLog('🛡️ v774: republish request de ${reqAuthor?.substring(0, 8) ?? "desconhecido"} ignorado — não é o provedor da ordem ${orderId.substring(0, 8)}');
+        // v983 [P6]: marcar como rejeitado. Sem isto o sync re-adicionava o
+        // pedido a cada ~23 s e este log repetia a noite toda.
+        _nostrOrderService.markRepublishRequestRejected(orderId);
         continue;
       }
 
@@ -6807,6 +8729,8 @@ class OrderProvider with ChangeNotifier {
           newStatus: 'completed',
           providerId: order.providerId,
           orderUserPubkey: order.userPubkey,
+
+          paymentProof: atestadoParaRepublicar(order, _currentUserPubkey),
         );
         broLog('✅ Re-publicado completed via nudge para ${orderId.substring(0, 8)}');
       } catch (e) {
@@ -6816,6 +8740,8 @@ class OrderProvider with ChangeNotifier {
 
     // v811 Fix 3: remover da fila apenas os pedidos processados neste ciclo;
     // os demais (além do batch de 2) permanecem para o próximo ciclo.
+    // v1004: e marcar como atendidos — o mesmo pedido não volta.
+    _nostrOrderService.markRepublishRequestsHandled(batch);
     _nostrOrderService.removeRepublishRequests(batch);
   }
 
@@ -6829,7 +8755,7 @@ class OrderProvider with ChangeNotifier {
     if (privateKey == null || privateKey.isEmpty) return;
 
     // Diagnóstico: listar TODAS as ordens não-terminais
-    final nonTerminal = _orders.where((o) => !['completed', 'cancelled', 'liquidated'].contains(o.status)).toList();
+    final nonTerminal = _orders.where((o) => !['completed', 'cancelled', 'liquidated', 'disputed'].contains(o.status)).toList();
     broLog('🔍 _republishUnpublished: ${nonTerminal.length} ordens não-terminais de ${_orders.length} total');
     for (final o in nonTerminal) {
       // v790: userPubkey vazio (snapshot R5b) crashava aqui a cada sync.
@@ -6840,7 +8766,7 @@ class OrderProvider with ChangeNotifier {
     // v801: 'disputed' e ordens já resolvidas por mediação NUNCA republicam
     // (mesmo filtro do republishLocalOrdersToNostr — zumbi pós-disputa).
     final candidates = _orders.where((o) =>
-      !['completed', 'cancelled', 'liquidated'].contains(o.status) &&
+      !['completed', 'cancelled', 'liquidated', 'disputed'].contains(o.status) &&
       o.status != 'disputed' &&
       (o.metadata?['wasDisputed'] != true) &&
       (o.metadata?['disputeResolvedAt'] == null) &&
@@ -6851,7 +8777,26 @@ class OrderProvider with ChangeNotifier {
     if (candidates.isEmpty) return;
     broLog('🔄 _republishUnpublishedPendingOrders: ${candidates.length} ordens sem eventId para publicar');
 
-    for (final order in candidates) {
+    for (final candidate in candidates) {
+      // v983 [P4]: reler a ordem do estado ATUAL antes de publicar.
+      //
+      // A lista `candidates` foi capturada antes do loop. Se o status mudou
+      // no meio (ex.: `pending` -> `payment_received`), publicar o objeto
+      // capturado regride o status nos relays. Foi o que aconteceu com a
+
+      // `payment_received` das 21:01:24.
+      final idxNow = _orders.indexWhere((o) => o.id == candidate.id);
+      if (idxNow == -1) continue;
+      final order = _orders[idxNow];
+
+      // v983 [P4]: nao republicar ordem recem-criada (o publish inicial
+      // ainda pode estar em voo) nem ordem que ja ganhou eventId.
+      if (order.eventId != null && order.eventId!.isNotEmpty) continue;
+      if (DateTime.now().difference(order.createdAt).inSeconds < 60) {
+        broLog('⏳ v983: ${order.id.substring(0, 8)} criada ha <60s — publish inicial ainda em voo, pulando');
+        continue;
+      }
+
       try {
         final publishedEventId = await _nostrOrderService.republishOrderWithStatus(
           privateKey: privateKey,
@@ -6880,6 +8825,96 @@ class OrderProvider with ChangeNotifier {
 
   /// v436: Garante que o counterparty receba a confirmação de completed.
   /// o status completed para todas as ordens recentes onde somos o criador.
+  /// v983 [F4]: publica a lista de Disponiveis e so entao espera o
+  /// historico do provedor - e so UMA vez por sessao.
+  ///
+  /// Medido: `fetchProviderOrders` levava 38-50 s no fallback de relay. Como
+  /// as tres buscas estavam no mesmo `Future.wait`, a lista de Disponiveis so
+
+  /// a rodinha girava enquanto outro provedor pegava a ordem.
+  ///
+  /// Depois da primeira carga o historico continua sendo buscado, mas em
+  /// segundo plano: o sync nao espera por ele. As ordens que ele trouxer
+  /// entram pelo merge aditivo do R5b (`onBackgroundReconcile`), que ja
+  /// notifica a UI.
+  @visibleForTesting
+  Future<List<Order>> _aguardarHistoricoDoProvedor(
+    Future<List<Order>> Function() historico, {
+    required void Function() publicarDisponiveis,
+  }) async {
+    publicarDisponiveis();
+    if (_providerHistoryLoadedThisSession) {
+      // v983 [N1]: NAO disparar de novo. Antes o future era criado e o
+      // resultado descartado - o fallback de relay (38-50 s) rodava todo
+      // ciclo e podia sobrepor. O historico agora so e buscado quando a
+      // tela de historico pedir (`forceProviderHistoryForV983`).
+      //
+      // Recebe uma FACTORY, nao um Future: assim "nao disparar" e observavel
+      // no teste (o future nem chega a ser criado).
+      return const [];
+    }
+    final ordens = await historico();
+    if (ordens.isNotEmpty) _providerHistoryLoadedThisSession = true;
+    return ordens;
+  }
+
+  @visibleForTesting
+  Future<List<Order>> debugAguardarHistoricoDoProvedorForV983(
+    Future<List<Order>> Function() historico, {
+    required void Function() publicarDisponiveis,
+  }) =>
+      _aguardarHistoricoDoProvedor(historico,
+          publicarDisponiveis: publicarDisponiveis);
+
+  /// v983 [F3]: busca as provas de entrega de varias ordens AO MESMO TEMPO.
+  ///
+  /// Medido no aparelho (build 984, tela apagada): 3 ordens completed sem
+  /// prova local, cada uma pagando `fetchProofFromRelay` com timeout de 6 s,
+  /// davam **16.793 ms** em sequencia - a maior rajada da thread da tela em
+  /// todo o ciclo de manutencao (as outras 9 rotinas somavam 9-532 ms).
+  ///
+  /// Em paralelo o custo passa a ser o da busca mais lenta, nao a soma.
+  /// `null` = nao precisou buscar (ja havia prova local) ou a busca falhou.
+  @visibleForTesting
+  Future<List<Map<String, String>?>> _buscarProvasEmParalelo(
+    List<Order> ordens,
+  ) =>
+      Future.wait(ordens.map((o) async {
+        final temLocal =
+            (o.metadata?['paymentProof'] as String?)?.isNotEmpty == true ||
+            (o.metadata?['proofImage'] as String?)?.isNotEmpty == true ||
+            o.metadata?['proofReceivedAt'] != null;
+        if (temLocal) return null;
+        try {
+          final override = proofFetchOverrideForV983;
+          if (override != null) return await override(o.id);
+          return await _nostrOrderService
+              .fetchProofFromRelay(o.id)
+              .timeout(const Duration(seconds: 6), onTimeout: () => null);
+        } catch (_) {
+          return null;
+        }
+      }));
+
+  /// v983 [F3]: roda o auto-repair para teste.
+  @visibleForTesting
+  Future<void> debugAutoRepairForV983() => _autoRepairMissingOrderEvents(
+        allPendingOrders: const [],
+        userOrders: const [],
+        providerOrders: const [],
+      );
+
+  /// v983 [F3]: roda a republicacao de `completed` para teste.
+  @visibleForTesting
+  Future<void> debugRepublishUnconfirmedForV983() =>
+      _republishUnconfirmedCompletions();
+
+  @visibleForTesting
+  Future<List<Map<String, String>?>> debugBuscarProvasEmParaleloForV983(
+    List<Order> ordens,
+  ) =>
+      _buscarProvasEmParalelo(ordens);
+
   Future<void> _republishUnconfirmedCompletions() async {
     final privateKey = _nostrService.privateKey;
     if (privateKey == null || privateKey.isEmpty) return;
@@ -6915,7 +8950,14 @@ class OrderProvider with ChangeNotifier {
 
     broLog('🔄 _republishUnconfirmedCompletions: ${toRepublish.length} de ${candidates.length} ordens completed para re-publicar');
 
-    for (final order in toRepublish) {
+    // v983 [F3]: buscar as provas EM PARALELO.
+    final swProva = Stopwatch()..start();
+    final provas = await _buscarProvasEmParalelo(toRepublish);
+    swProva.stop();
+    final swPub = Stopwatch()..start();
+
+    for (var oi = 0; oi < toRepublish.length; oi++) {
+      final order = toRepublish[oi];
       _completionRepublishThrottle[order.id] = now;
                 try {
         // v779 (M1): validar PROVA antes de republicar completion. Sem prova,
@@ -6927,41 +8969,522 @@ class OrderProvider with ChangeNotifier {
             (order.metadata?['paymentProof'] as String?)?.isNotEmpty == true ||
             (order.metadata?['proofImage'] as String?)?.isNotEmpty == true ||
             order.metadata?['proofReceivedAt'] != null;
-        Map<String, dynamic>? relayProof;
-        if (!hasLocalProof) {
-          try {
-            relayProof = await _nostrOrderService.fetchProofFromRelay(order.id)
-                .timeout(const Duration(seconds: 6), onTimeout: () => null);
-          } catch (_) {}
-        }
+        // v983 [F3]: prova ja buscada em paralelo acima.
+        final relayProof = provas[oi];
         final proofAuthor = relayProof?['senderPubkey']?.toString() ?? '';
         if (!hasLocalProof && proofAuthor.isEmpty) {
           broLog('v779-M1: ${order.id.substring(0, 8)} SEM prova (local+relay) - completion NAO republicada');
           continue;
         }
-        await _nostrOrderService.updateOrderStatus(
-          privateKey: privateKey,
-          orderId: order.id,
-          newStatus: 'completed',
-          providerId: order.providerId,
-          orderUserPubkey: order.userPubkey,
-          // v823a: preservar o atestado de entrega (o republish direto no
-          // serviço clobberava o update que tinha o preimage — c2ee78f3).
-          paymentProof: order.metadata?['paymentPreimage'] as String?,
-        );
-        broLog('✅ Re-publicado completed para ${order.id.substring(0, 8)}');
+        // v983 [F3]: NAO esperar a publicacao.
+        //
+        // Medido no aparelho (build 984): depois de paralelizar a busca de
+        // prova (20 ms), o custo virou a PUBLICACAO - 14.601 ms para 2
+        // ordens. `updateOrderStatus` espera o relay mais lento (15 s de
+        // prazo) e ainda repete uma vez quando o relay nao responde.
+        //
+        // A republicacao de `completed` e manutencao IDEMPOTENTE: o evento e
+        // replaceable (#d unico) e a ordem ja esta concluida localmente. Nao
+        // ha dinheiro em jogo - so o anuncio do comprovante. Segurar a
+        // thread da tela por 15 s para reanunciar nao paga.
+        //
+        // O throttle de 30 min por ordem ja foi marcado acima, entao disparar
+        // sem esperar nao vira tempestade de publicacoes.
+        final publicar = republishPublishOverrideForV983 ??
+            (({required String orderId, String? paymentProof}) =>
+                _nostrOrderService.updateOrderStatus(
+                  privateKey: privateKey,
+                  orderId: orderId,
+                  newStatus: 'completed',
+                  providerId: order.providerId,
+                  orderUserPubkey: order.userPubkey,
+                  paymentProof: paymentProof,
+                ));
+        unawaited(publicar(
+              orderId: order.id,
+              paymentProof: order.metadata?['paymentPreimage'] as String?,
+            )
+            .then((ok) => broLog(ok
+                ? '✅ Re-publicado completed para ${order.id.substring(0, 8)}'
+                : '⚠️ Re-publicacao de ${order.id.substring(0, 8)} sem OK de relay'))
+            .catchError((Object e) => broLog(
+                '⚠️ Falha ao re-publicar completed para ${order.id.substring(0, 8)}: $e')));
       } catch (e) {
         broLog('⚠️ Falha ao re-publicar completed para ${order.id.substring(0, 8)}: $e');
       }
     }
+    swPub.stop();
+    if (NostrOrderService.debugPerfLogForV983) {
+      broLog('[PERF-F3] prova=${swProva.elapsedMilliseconds}ms '
+          'publicacao=${swPub.elapsedMilliseconds}ms '
+          '(${toRepublish.length} ordens)');
+    }
   }
 
   /// Verificar se um status �?© mais recente que outro
+  @visibleForTesting
+  bool debugIsStatusMoreRecentForV962(String novo, String atual) =>
+      _isStatusMoreRecent(novo, atual);
+
+  /// v962b: `true` quando um evento 'disputed' NAO pode ser aplicado porque
+  /// a ordem foi cancelada PELA MEDIACAO (nao pelo comprador).
+  ///
+  /// O auditor apontou o caso de dinheiro que a regra ampla quebrava:
+  ///
+  /// - Comprador cancela ANTES de o sync mostrar o aceite.
+  /// - O app do provedor ignora esse cancelamento (regra do v708) e o
+  ///   provedor paga o boleto.
+  /// - Se a disputa do provedor for ignorada, os sats do comprador ficam
+  ///   livres (ordem encerrada nao trava saldo) e o provedor nao recebe ?
+  ///   nem pela mediacao, porque a busca de resolucao so roda para ordens
+  ///   em disputa.
+  ///
+  /// Por isso o bloqueio vale SO quando a ordem ja tem resolucao de
+  /// disputa (`disputeResolvedAt` ou `wasDisputed`). Cancelamento manual
+  /// continua aceitando a disputa.
+  static bool _blocksDisputedOverResolvedCancel(Order order, String newStatus) {
+    if (newStatus != 'disputed') return false;
+    if (order.status != 'cancelled') return false;
+    return order.metadata?['disputeResolvedAt'] != null ||
+        order.metadata?['wasDisputed'] == true;
+  }
+
+  @visibleForTesting
+  bool debugBlocksDisputedOverResolvedCancelForV962(
+          Order order, String newStatus) =>
+      _blocksDisputedOverResolvedCancel(order, newStatus);
+
+  /// v1000: status gravados por um build de TESTE que a linha principal não
+  /// tem. 'accept_expired' veio do R3 (v816, branch test/r3-perf-integration:
+  /// "aceite expira em 1h sem prova"). O iPhone rodou esse build e a ordem
+
+  ///
+  /// Nada no app atual tira a ordem desse status: `_isStatusMoreRecent`
+  /// recusa qualquer status novo quando não conhece o atual. Com hash de
+  /// pagamento e sem status terminal, ela trava o saldo para sempre
+  /// (`committedSats`).
+  static const Set<String> statusLegados = {'accept_expired'};
+
+  DateTime? _ultimaRecuperacaoDeLegado;
+  Future<void>? _recuperacaoDeLegadoEmCurso;
+
+  /// v1000: as rotinas v1000 rodam sem segurar o sync. O teste espera as que
+  /// estão em andamento para conferir o resultado (e não passar à toa).
+  @visibleForTesting
+  Future<void> debugAguardarRotinasV1000() async {
+    final emCurso = [_recuperacaoDeLegadoEmCurso, _reenvioDeComprovanteEmCurso]
+        .whereType<Future<void>>()
+        .toList();
+    await Future.wait(emCurso.map((f) => f.catchError((Object _) {})));
+  }
+
+  /// v1000: uma execução por vez; quem chega no meio recebe a que já roda.
+  Future<void> _recuperarOrdensComStatusLegado() {
+    final emCurso = _recuperacaoDeLegadoEmCurso;
+    if (emCurso != null) return emCurso;
+    final f = _recuperarOrdensComStatusLegadoAgora()
+        .whenComplete(() => _recuperacaoDeLegadoEmCurso = null);
+    _recuperacaoDeLegadoEmCurso = f;
+    return f;
+  }
+
+  /// v1000: leva para `completed` a ordem com status legado que o PRÓPRIO
+  /// comprador já concluiu (30080 'completed' assinado por ele).
+  ///
+  /// É o que o sync normal faria se o evento ainda estivesse na janela de 14
+  /// dias. Sem conclusão assinada pelo comprador, a ordem fica como está
+  /// (travada). Voltar para 'accepted' traria o comprovante antigo do
+  /// provedor como `awaiting_confirmation` com a data dele, e a
+  /// auto-liquidação de 36h pagaria na hora, sem o comprador decidir.
+  Future<void> _recuperarOrdensComStatusLegadoAgora() async {
+    final eu = _currentUserPubkey;
+    if (eu == null || eu.isEmpty) return;
+    final ids = _orders
+        .where((o) => statusLegados.contains(o.status) && o.userPubkey == eu)
+        .map((o) => o.id)
+        .toSet()
+        .toList();
+    if (ids.isEmpty) return;
+    final agora = DateTime.now();
+    final ultima = _ultimaRecuperacaoDeLegado;
+    if (ultima != null &&
+        agora.difference(ultima) < const Duration(minutes: 10)) {
+      return;
+    }
+    _ultimaRecuperacaoDeLegado = agora;
+
+    final conclusoes =
+        await _nostrOrderService.fetchConclusoesDoComprador(eu, ids);
+    var mudou = false;
+    for (final id in ids) {
+      final idx = _orders.indexWhere((o) => o.id == id);
+      if (idx == -1) continue;
+      final atual = _orders[idx];
+      if (!statusLegados.contains(atual.status)) continue;
+      final ts = conclusoes[id];
+      if (ts == null) {
+        broLog('v1000: ${id.substring(0, 8)} com status legado '
+            '"${atual.status}" e sem conclusão do comprador nos relays — '
+            'continua travada');
+        continue;
+      }
+      final concluidaEm = DateTime.fromMillisecondsSinceEpoch(ts * 1000);
+      _orders[idx] = atual.copyWith(
+        status: 'completed',
+        completedAt: atual.completedAt ?? concluidaEm,
+        metadata: {
+          ...?atual.metadata,
+          'statusLegadoRecuperado': atual.status,
+        },
+      );
+      mudou = true;
+      broLog('v1000: ${id.substring(0, 8)} "${atual.status}" -> completed '
+          '(concluída pelo comprador em ${concluidaEm.toIso8601String()})');
+    }
+    if (mudou) {
+      await _saveOrders();
+      _throttledNotify();
+    }
+  }
+
+  /// v1000: comprovante que SUMIU dos relays é reenviado pelo provedor.
+  ///
+  /// O comprador só vê o comprovante pelo 30081 do provedor. Quando ele some
+  /// dos relays (relay fora do ar, base perdida, evento quebrado), a ordem
+  /// fica em "aguardando confirmação" sem foto e nada reenvia: o provedor
+  /// guarda o comprovante no aparelho, e o AUTO-REPAIR (v253) republica só o
+
+  /// (NIP-40 de 30 dias antes da v864) e o Android seguia sem a foto em 09/12.
+  ///
+  /// Devolve o comprovante a reenviar, ou null se a ordem não se qualifica.
+  @visibleForTesting
+  static String? comprovanteParaReenviar(Order o, String eu,
+      {String? doCache, DateTime? agora}) {
+    if (o.providerId != eu) return null;
+    // O mediador nunca age como provedor: o 30081 dele trocaria o Bro.
+    if (eu == AppConfig.adminPubkey) return null;
+    final dono = o.userPubkey;
+    // Sem o comprador não há como cifrar: o comprovante sairia em claro.
+    if (dono == null || dono.isEmpty || dono == eu) return null;
+    if (o.status != 'awaiting_confirmation' && o.status != 'liquidated') {
+      return null;
+    }
+    final m = o.metadata ?? const <String, dynamic>{};
+    // Perdedor de corrida nunca publica comprovante (v820d/v993).
+    if (m['lostRace'] == true) return null;
+    if (m['providerPaymentReceived'] == true ||
+        m['autoPaymentCompleted'] == true) {
+      return null;
+    }
+    // v1001: o MEU aceite assinado nomeia o comprador. Ordem que diz outro
+    // veio de um 30078 que não é o que eu aceitei: nunca cifro para ele.
+    final doMeuAceite = m['compradorNoMeuAceite'];
+    if (doMeuAceite is String && doMeuAceite.isNotEmpty && doMeuAceite != dono) {
+      return null;
+    }
+    // Janela de 30 dias desde o envio: cada conferência baixa o 30081
+    // (~90 KB). Ordem parada há mais tempo não justifica o tráfego...
+    if ((agora ?? DateTime.now()).difference(_enviadoEm(o)) >
+        const Duration(days: 30)) {
+      // v1001: ...a não ser que o comprador AINDA espere o comprovante e eu
+      // saiba quem ele é: enviei daqui (`proofSentAt`) ou o meu aceite
+
+      // relays (NIP-40 de 30 dias antes da v864) e o comprador esperava havia
+      // 81 dias. Conferência de ordem antiga visível: a cada 7 dias.
+      final seiQuemE = m['proofSentAt'] != null || doMeuAceite == dono;
+      if (o.status != 'awaiting_confirmation' || !seiQuemE) return null;
+    }
+    for (final v in [m['proofImage'], m['paymentProof'], doCache]) {
+      if (v is String &&
+          v.isNotEmpty &&
+          !v.startsWith('[encrypted:') &&
+          // Acima do limite do NIP-44 a cifra falha; o reenvio não publica
+          // em texto claro, então nem confere.
+          v.length <= 0xFFFF &&
+          ProofPayload.isImageBase64(v)) {
+        return v;
+      }
+    }
+    return null;
+  }
+
+  Future<void>? _reenvioDeComprovanteEmCurso;
+
+  /// v1000: quando o comprovante foi enviado (para a janela de 30 dias).
+  static DateTime _enviadoEm(Order o) {
+    final m = o.metadata ?? const <String, dynamic>{};
+    return DateTime.tryParse(m['proofSentAt']?.toString() ?? '') ??
+        DateTime.tryParse(m['completedAt']?.toString() ?? '') ??
+        o.createdAt;
+  }
+
+  /// v1000: quando conferir de novo cada ordem (gravado na ordem, vale entre
+  /// aberturas do app).
+  static const String chaveProximaConferenciaDoComprovante =
+      'comprovanteProximaConferencia';
+
+  @visibleForTesting
+  Future<void> debugReenviarComprovantesForV1000() =>
+      _reenviarComprovantesSumidos();
+
+  void _marcarProximaConferencia(String orderId, Duration daqui) {
+    final i = _orders.indexWhere((x) => x.id == orderId);
+    if (i == -1) return;
+    _orders[i] = _orders[i].copyWith(metadata: {
+      ...?_orders[i].metadata,
+      chaveProximaConferenciaDoComprovante:
+          DateTime.now().add(daqui).toIso8601String(),
+    });
+  }
+
+  /// v1000: uma execução por vez (sync do usuário e do provedor chamam);
+  /// quem chega no meio recebe a que já roda.
+  Future<void> _reenviarComprovantesSumidos() {
+    final emCurso = _reenvioDeComprovanteEmCurso;
+    if (emCurso != null) return emCurso;
+    final f = _reenviarComprovantesSumidosAgora()
+        .whenComplete(() => _reenvioDeComprovanteEmCurso = null);
+    _reenvioDeComprovanteEmCurso = f;
+    return f;
+  }
+
+  /// v1000: confere até 2 ordens por vez e republica o MEU 30081 quando
+  /// nenhum relay que respondeu o tem. Comprovante visível: próxima conferência
+  /// em 24 h (7 dias se tiver mais de 30 dias). Reenviado, sem resposta ou
+  /// falha: em 30 min.
+  ///
+  /// Vai o MESMO comprovante e a invoice mais recente do provedor
+  /// (`providerInvoice`, mantida pela renovação v447). Sem invoice_refresh:
+  /// um refresh com invoice velha passaria na frente da nova no
+  /// `fetchOrderCompleteEvent`.
+  Future<void> _reenviarComprovantesSumidosAgora() async {
+    final eu = _currentUserPubkey;
+    final privateKey = _nostrService.privateKey;
+    if (eu == null || eu.isEmpty || privateKey == null || privateKey.isEmpty) {
+      return;
+    }
+    final agora = DateTime.now();
+    final lote = <String>[];
+    for (final o in _orders) {
+      if (lote.length >= 2) break;
+      final proxima = DateTime.tryParse(
+          o.metadata?[chaveProximaConferenciaDoComprovante]?.toString() ??
+              '');
+      if (proxima != null && agora.isBefore(proxima)) continue;
+      if (comprovanteParaReenviar(o, eu,
+              doCache: _proofImageCache[o.id], agora: agora) !=
+          null) {
+        lote.add(o.id);
+      }
+    }
+    if (lote.isEmpty) return;
+    for (final id in lote) {
+      final curto = id.substring(0, 8);
+      final visivel = await _nostrOrderService.meuComprovanteNosRelays(id, eu);
+      if (visivel == true) {
+        // v1001: ordem de mais de 30 dias (só reenviada quando o comprador
+        // ainda espera) é conferida a cada 7 dias, não todo dia.
+        final i = _orders.indexWhere((x) => x.id == id);
+        final antiga = i != -1 &&
+            agora.difference(_enviadoEm(_orders[i])) > const Duration(days: 30);
+        _marcarProximaConferencia(
+            id, antiga ? const Duration(days: 7) : const Duration(hours: 24));
+        continue;
+      }
+      if (visivel == null) {
+        _marcarProximaConferencia(id, const Duration(minutes: 30));
+        continue;
+      }
+      // Veto do watchtower (v758): se ele sabe que o canônico é outro, não
+      // publico. Desconhecido ou fora do ar segue (o comprovante é meu).
+      var vetado = false;
+      try {
+        final wt = await ApiService()
+            .get('/canonical/$id')
+            .timeout(const Duration(seconds: 6), onTimeout: () => null);
+        final canon = wt != null && wt['known'] == true
+            ? wt['canonical']?.toString() ?? ''
+            : '';
+        if (canon.isNotEmpty && canon != eu) {
+          vetado = true;
+          broLog('v1000: comprovante de $curto NÃO reenviado — canônico '
+              'é ${canon.substring(0, 8)}');
+        }
+      } catch (_) {}
+      if (vetado) {
+        _marcarProximaConferencia(id, const Duration(hours: 24));
+        continue;
+      }
+      // A renovação de invoice (v447) e a marcação de corrida perdida (v699)
+      // rodam em paralelo e podem ter mudado a ordem nas esperas acima. Com a
+      // renovação em andamento, a invoice nova pode já estar no relay e ainda
+      // não gravada aqui: um 30081 agora levaria a velha com horário mais novo
+      // (o comprador pega o evento mais novo). Fica para o próximo sync.
+      if (_isRenewingInvoices) continue;
+      final i = _orders.indexWhere((x) => x.id == id);
+      if (i == -1) continue;
+      final atual = _orders[i];
+      final prova = comprovanteParaReenviar(atual, eu,
+          doCache: _proofImageCache[id], agora: DateTime.now());
+      if (prova == null) continue;
+      broLog('v1000: comprovante de $curto sumiu dos relays — reenviando');
+      final ok = await _nostrOrderService
+          .completeOrderOnNostr(
+            order: atual,
+            providerPrivateKey: privateKey,
+            proofImageBase64: prova,
+            providerInvoice: atual.metadata?['providerInvoice'] as String?,
+            e2eId: atual.metadata?['e2eId'] as String?,
+            publicarInvoiceRefresh: false,
+          )
+          .timeout(const Duration(seconds: 30), onTimeout: () => false);
+      _marcarProximaConferencia(id, const Duration(minutes: 30));
+      broLog(ok
+          ? 'v1000: comprovante de $curto reenviado'
+          : 'v1000: falha ao reenviar comprovante de $curto');
+    }
+    await _saveOrders();
+  }
+
+  /// v1000: este aparelho enviou o comprovante da ordem como provedor.
+  static bool _enviouComprovanteDaqui(Order o) {
+    final m = o.metadata;
+    if (m == null) return false;
+    if (m['proofSentAt'] != null) return true;
+    for (final k in const ['proofImage', 'paymentProof']) {
+      final v = m[k];
+      if (v is String && ProofPayload.isImagePayload(v)) return true;
+    }
+    return false;
+  }
+
+  /// v1000: uma entrada por id, na posição da primeira. Fica a cópia de
+  /// status mais avançado; comprovante que só a outra cópia tem é mantido.
+  ///
+
+  /// travado contava 2 × 28.318 sats.
+  List<Order> _semOrdensRepetidas(List<Order> lista) {
+    final posicao = <String, int>{};
+    final saida = <Order>[];
+    final grupos = <String, List<Order>>{};
+    for (final o in lista) {
+      final i = posicao[o.id];
+      if (i == null) {
+        posicao[o.id] = saida.length;
+        saida.add(o);
+        continue;
+      }
+      final atual = saida[i];
+      // Só aloca grupo a partir da segunda ocorrência.
+      final grupo = grupos[o.id];
+      if (grupo == null) {
+        grupos[o.id] = [atual, o];
+      } else {
+        grupo.add(o);
+      }
+      final novaVence = _isStatusMoreRecent(o.status, atual.status);
+      saida[i] = novaVence
+          ? _comComprovanteDe(o, atual)
+          : _comComprovanteDe(atual, o);
+    }
+    for (final entry in grupos.entries) {
+      final i = posicao[entry.key]!;
+      saida[i] = _comVinculoDeReciboUnico(saida[i], entry.value)
+          .retainingLocalCoordinator(entry.value, _currentUserPubkey);
+    }
+    return saida;
+  }
+
+  /// v1012 (C65): depois de escolher status/comprovantes como antes, só
+  /// recupera o vínculo local de recibo quando o ganhador não tem metadata de
+  /// taxa nem referência local, o dono ativo é o mesmo e há UMA única
+  /// referência válida no grupo (mesmo id/dono). Conflito (2+ referências,
+  /// inclusive local x metadata na mesma cópia), metadata já presente no
+  /// ganhador ou cópia de outra conta não recupera. Não altera metadata nem
+  /// pagamento.
+  Order _comVinculoDeReciboUnico(Order ganhador, List<Order> copias) {
+    final ativo = _currentUserPubkey;
+    if (ativo == null || ativo.isEmpty) return ganhador;
+    if (ganhador.userPubkey != ativo) return ganhador;
+    final mdGanhador = ganhador.metadata?['feePaymentHash'];
+    if (mdGanhador != null && mdGanhador.toString().isNotEmpty) {
+      return ganhador;
+    }
+    if (ganhador.feeReferenceForReceipt != null) return ganhador;
+    final refs = <String>{};
+    Order? origem;
+    for (final c in copias) {
+      if (identical(c, ganhador)) continue;
+      if (c.userPubkey != ativo) continue;
+      final md = Order.validReceiptLink(c.metadata?['feePaymentHash']);
+      final local = Order.validReceiptLink(c.feeReferenceForReceipt);
+      // Conflito local x metadata na própria cópia: não importa nada.
+      if (md != null && local == null) return ganhador;
+      if (md != null) refs.add(md);
+      if (local != null) {
+        refs.add(local);
+        origem ??= c;
+      }
+    }
+    if (refs.length != 1 || origem == null) return ganhador;
+    return ganhador.retainingLocalReceiptOf(origem, ativo);
+  }
+
+  @visibleForTesting
+  List<Order> debugSemOrdensRepetidasForC65(List<Order> lista) =>
+      _semOrdensRepetidas(lista);
+
+  static Order _comComprovanteDe(Order fica, Order sai) {
+    final deSai = sai.metadata;
+    if (deSai == null || deSai.isEmpty) return fica;
+    final meta = <String, dynamic>{...?fica.metadata};
+    var mudou = false;
+    for (final k in const [
+      'proofImage',
+      'paymentProof',
+      'proofImage_nip44',
+      'proofImage_senderPubkey',
+      'encryption',
+    ]) {
+      final v = deSai[k];
+      if (v is! String || v.isEmpty) continue;
+      final atual = meta[k];
+      final vazio = atual is! String || atual.isEmpty;
+      final soMarcador = atual is String &&
+          atual.startsWith('[encrypted:') &&
+          !v.startsWith('[encrypted:');
+      if (vazio || soMarcador) {
+        meta[k] = v;
+        mudou = true;
+      }
+    }
+    return mudou ? fica.copyWith(metadata: meta) : fica;
+  }
+
   bool _isStatusMoreRecent(String newStatus, String currentStatus) {
     // CORRE�?�?��?�?O: Apenas status FINAIS n�?£o podem regredir
     // accepted e awaiting_confirmation PODEM evoluir para completed/liquidated
     // CORRE�?�?��?�?O CR�?TICA: 'cancelled' �?© estado TERMINAL absoluto
     // Nada pode sobrescrever cancelled (exceto disputed)
+    // v962b: 'disputed' NAO reabre ordem cancelada PELA MEDIACAO.
+    //
+
+    // de 07/11 14:20 continua nos relays. A cada sync ele voltava, esta
+    // funcao dizia "disputed vence cancelled", o status local virava
+    // 'disputed', o guard v811 trocava para 'cancelled' e o republish
+    // publicava 'cancelled' de novo ? a cada ~1,5 min, para sempre.
+    //
+    // A resolucao da disputa (07/11 13:28) e ANTERIOR ao evento 'disputed'
+    // (14:20): o provedor reabriu a disputa DEPOIS de ela ser resolvida.
+    //
+    // ATENCAO: esta funcao NAO recebe a ordem, entao nao consegue ver se o
+    // cancelamento veio da mediacao. A regra "cancelada pela mediacao nao
+    // reabre" fica em `_blocksDisputedOverResolvedCancel`, chamada nos
+    // pontos onde a ordem esta disponivel. Aqui mantemos a regra antiga
+    // porque o cancelamento MANUAL do comprador PRECISA aceitar a disputa
+    // do provedor (cenario de dinheiro: comprador cancela antes do sync
+    // mostrar o aceite, provedor paga o boleto, e sem a disputa os sats do
+    // comprador ficam livres e o provedor nao recebe).
     if (currentStatus == 'cancelled') {
       return newStatus == 'disputed';
     }
@@ -7013,6 +9536,34 @@ class OrderProvider with ChangeNotifier {
   /// Republicar ordens locais que n�?£o t�?ªm eventId no Nostr
   /// �?štil para migrar ordens criadas antes da integra�?§�?£o Nostr
   /// SEGURAN�?�?�A: S�?³ republica ordens que PERTENCEM ao usu�?¡rio atual!
+  /// v951: exp?e os candidatos a republica??o para teste.
+  ///
+  /// O filtro ? a parte que importa: ordem terminal N?O pode voltar como
+  /// PENDING para os provedores.
+  @visibleForTesting
+  List<Order> debugRepublishCandidatesForV951() =>
+      _republishCandidates();
+
+  /// v951: filtro de candidatos a republica??o (extra?do para teste).
+  List<Order> _republishCandidates() {
+    if (_currentUserPubkey == null || _currentUserPubkey!.isEmpty) {
+      return const [];
+    }
+    return _orders.where((order) {
+      if (order.userPubkey != _currentUserPubkey) return false;
+      if (order.status == 'disputed') return false;
+      final meta = order.metadata ?? const {};
+      if (meta['wasDisputed'] == true ||
+          meta['disputeResolvedAt'] != null) {
+        return false;
+      }
+      const terminal = {'completed', 'cancelled', 'liquidated'};
+      if (terminal.contains(order.status)) return false;
+      if (order.eventId == null || order.eventId!.isEmpty) return true;
+      return false;
+    }).toList();
+  }
+
   Future<int> republishLocalOrdersToNostr() async {
     final privateKey = _nostrService.privateKey;
     if (privateKey == null) {
@@ -7026,18 +9577,7 @@ class OrderProvider with ChangeNotifier {
     int republished = 0;
     
     // PERFORMANCE: Coletar ordens a republicar e fazer em paralelo
-    final ordersToRepublish = _orders.where((order) {
-      if (order.userPubkey != _currentUserPubkey) return false;
-      // v801: NUNCA republicar ordem em disputa ou já resolvida por mediação.
-      // Republish de 'disputed' sem eventId recriava a ordem como PENDING nos
-      // relays DEPOIS da resolução terminal (zumbi pós-disputa, incidente
-      // 5095634d de 14/11: republicada 20min após a resolução da mediadora).
-      if (order.status == 'disputed') return false;
-      final meta = order.metadata ?? const {};
-      if (meta['wasDisputed'] == true || meta['disputeResolvedAt'] != null) return false;
-      if (order.eventId == null || order.eventId!.isEmpty) return true;
-      return false;
-    }).toList();
+    final ordersToRepublish = _republishCandidates();
     
     if (ordersToRepublish.isEmpty) return 0;
     
@@ -7271,16 +9811,8 @@ class OrderProvider with ChangeNotifier {
           // Marcar pagamento como usado
           usedPaymentIds.add(paymentId);
           
-          // IMPORTANTE: Se vai marcar como 'completed', enviar taxa da plataforma primeiro
-          bool feeSuccess = true;
-          if (newStatus == 'completed') {
-            feeSuccess = await PlatformFeeService.sendPlatformFee(
-              orderId: order.id,
-              totalSats: expectedSats,
-            );
-            if (!feeSuccess) {
-            }
-          }
+          // Uma associação manual por valor não prova que faltou a taxa.
+          // Preservar o estado anterior sem enviar nem fabricar confirmação.
           
           // Atualizar ordem
           await updateOrderStatus(
@@ -7292,7 +9824,6 @@ class OrderProvider with ChangeNotifier {
               'reconciledFrom': 'force_reconcile',
               'paymentAmount': paymentAmount,
               'paymentId': paymentId,
-              'platformFeeSent': feeSuccess,
             },
           );
           
@@ -7302,7 +9833,7 @@ class OrderProvider with ChangeNotifier {
             'newStatus': newStatus,
             'paymentAmount': paymentAmount,
             'expectedAmount': expectedSats,
-            'platformFeeSent': feeSuccess,
+            'platformFeeSent': order.metadata?['platformFeeSent'],
           });
           
           updated++;
@@ -7337,14 +9868,7 @@ class OrderProvider with ChangeNotifier {
     
     final order = _orders[index];
     
-    // IMPORTANTE: Enviar taxa da plataforma primeiro
-    final expectedSats = (order.btcAmount * 100000000).toInt();
-    final feeSuccess = await PlatformFeeService.sendPlatformFee(
-      orderId: order.id,
-      totalSats: expectedSats,
-    );
-    if (!feeSuccess) {
-    }
+    // A ação corrige apenas o estado. Não cria uma nova cobrança.
     
     _orders[index] = order.copyWith(
       status: 'completed',
@@ -7353,7 +9877,6 @@ class OrderProvider with ChangeNotifier {
         ...?order.metadata,
         'forcedCompleteAt': DateTime.now().toIso8601String(),
         'forcedBy': 'user_manual',
-        'platformFeeSent': feeSuccess,
       },
     );
     
@@ -7499,6 +10022,10 @@ class OrderProvider with ChangeNotifier {
       exp.timer?.cancel();
     }
     _syncExpectations.clear();
+    _disposed = true;
+    _receiptSessionEpoch++;
+    _uninstallReceiptObserver();
+    feeLinkRevision.dispose();
     _saveDebounceTimer?.cancel();
     _notifyDebounceTimer?.cancel();
     super.dispose();
@@ -7514,4 +10041,16 @@ class _SyncExpectation {
   // can detect partial progress and reset the timer accordingly.
   String? lastSeenStatus;
   _SyncExpectation({required this.expectedStatus, required this.triggeredAt});
+}
+
+/// v976: o que fazer com uma ordem marcada como "provedor pago".
+enum DecisaoPagamentoProvedor {
+  /// Algum pagamento da ordem liquidou: o provedor recebeu.
+  jaPago,
+
+  /// Algum pagamento esta em transito: esperar, nao pagar de novo.
+  esperar,
+
+  /// Nenhum pagamento da ordem liquidou nem esta pendente: pagar.
+  pagarDeNovo,
 }

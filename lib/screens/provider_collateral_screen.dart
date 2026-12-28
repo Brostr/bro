@@ -34,6 +34,15 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
   /// Saldo efetivamente disponível para garantia
   int get _availableBalance => (_walletBalance - _committedSats).clamp(0, _walletBalance);
 
+  /// v999: garantia do tier ESCOLHIDO na cotação de hoje (ela é em reais); o
+  /// valor salvo guarda os sats do dia em que o tier foi ativado.
+  int get _tierSatsNow {
+    final atual = _currentCollateral;
+    if (atual == null) return 0;
+    final def = _tiers?.where((t) => t.id == atual.tierId);
+    return (def != null && def.isNotEmpty) ? def.first.requiredCollateralSats : atual.lockedSats;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -151,7 +160,7 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
     
     // Se saldo é 0, tier não pode estar ativo
     final effectiveTierLocked = effectiveWalletBalance > 0 
-        ? (_currentCollateral?.lockedSats ?? 0) 
+        ? _tierSatsNow
         : 0;
     
     // Se saldo é 0, não há sats comprometidos
@@ -327,7 +336,7 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
               // Usar o valor ATUALIZADO do tier, não o valor salvo
               final requiredSatsNow = currentTierDef?.requiredCollateralSats ?? _currentCollateral!.lockedSats;
               final minRequiredWithTolerance = (requiredSatsNow * 0.90).round(); // 10% tolerância
-              final showWarning = _walletBalance < minRequiredWithTolerance;
+              final showWarning = _availableBalance < minRequiredWithTolerance;
               
               broLog('📊 Tier ${_currentCollateral!.tierName}: salvo=${_currentCollateral!.lockedSats}, atualizado=$requiredSatsNow, mínimo=$minRequiredWithTolerance, saldo=$_walletBalance');
               
@@ -355,7 +364,7 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            l.tp('prov_coll_insufficient_msg', {'required': requiredSatsNow.toString(), 'min': minRequiredWithTolerance.toString(), 'balance': _walletBalance.toString()}),
+                            l.tp('prov_coll_insufficient_msg', {'required': requiredSatsNow.toString(), 'min': minRequiredWithTolerance.toString(), 'balance': _availableBalance.toString()}),
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                         ],
@@ -383,9 +392,17 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
               final minRequired = (requiredSatsNow * 0.90).round(); // 10% tolerância
               // R2: tier-1 sem garantia fica ATIVO mesmo com saldo 0.
               final isTier1NoCollateral = _currentCollateral!.tierId == 'trial' && requiredSatsNow == 0;
-              final isTierActive = (isTier1NoCollateral || _walletBalance > 0) && _walletBalance >= minRequired;
-              final isTierAtRisk = !isTier1NoCollateral && _walletBalance > 0 && _walletBalance < minRequired;
+              // v999: mesma conta do CollateralProvider (saldo - sats em ordens);
+              // antes esta tela usava o saldo bruto e mostrava "Ativo" enquanto
+              // o app avisava "Tier ajustado".
+              final isTierActive = (isTier1NoCollateral || _walletBalance > 0) && _availableBalance >= minRequired;
+              final isTierAtRisk = !isTier1NoCollateral && _walletBalance > 0 && _availableBalance < minRequired;
               final isTierInactive = !isTier1NoCollateral && _walletBalance == 0;
+              // v995: abaixo do mínimo, vale o tier que o saldo cobre.
+              final tierCoberto = isTierAtRisk && _tiers != null
+                  ? CollateralTier.tierCoberto(_tiers!, _currentCollateral!.tierId, _availableBalance)
+                  : null;
+              final maxOrdem = tierCoberto?.maxOrderValueBrl ?? _currentCollateral!.maxOrderBrl;
               
               return Container(
                 margin: const EdgeInsets.symmetric(horizontal: 16),
@@ -442,7 +459,7 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
                           Text(
                             isTierInactive 
                                 ? l.t('prov_coll_deposit_reactivate')
-                                : l.tp('prov_coll_max_order_brl', {'max': _currentCollateral!.maxOrderBrl.isFinite ? BitcoinPriceService.convertBrlForLanguage(_currentCollateral!.maxOrderBrl, Localizations.localeOf(context).languageCode).toStringAsFixed(0) : '∞'}),
+                                : l.tp('prov_coll_max_order_brl', {'max': maxOrdem.isFinite ? BitcoinPriceService.convertBrlForLanguage(maxOrdem, Localizations.localeOf(context).languageCode).toStringAsFixed(0) : '∞'}),
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                         ],
@@ -489,7 +506,7 @@ class _ProviderCollateralScreenState extends State<ProviderCollateralScreen> {
                 _buildTierCard(
                   _tiers![index],
                   _currentCollateral?.tierId == _tiers![index].id,
-                  _walletBalance >= (_tiers![index].requiredCollateralSats * 0.90).round(),
+                  _availableBalance >= (_tiers![index].requiredCollateralSats * 0.90).round(),
                 ),
             ],
           ),

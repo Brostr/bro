@@ -5,6 +5,7 @@ import 'package:bro_app/services/log_utils.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../config.dart';
 import 'local_collateral_service.dart';
+import 'secure_storage_factory.dart';
 import 'secure_storage_service.dart';
 import 'chat_service.dart';
 import 'content_moderation_service.dart';
@@ -23,14 +24,7 @@ class StorageService {
   }
   
   // Armazenamento seguro para dados sensíveis
-  static const _secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(
-      encryptedSharedPreferences: true,
-    ),
-    iOptions: IOSOptions(
-      accessibility: KeychainAccessibility.first_unlock,
-    ),
-  );
+  static final _secureStorage = SecureStorageFactory.create();
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
@@ -827,6 +821,145 @@ class StorageService {
   // Persiste resoluções de disputas localmente para não depender do relay
   
   static const String _resolvedDisputesKey = 'resolved_dispute_orderIds';
+
+  /// v975: DECISOES REAIS do admin, separadas do `_resolvedDisputesKey`.
+  ///
+  /// ## Por que separar
+  ///
+  /// `resolved_dispute_orderIds` mistura tres coisas:
+  ///   1. a decisao real do admin (resolved_user / resolved_provider);
+  ///   2. o backfill do v556 (status da ordem virou terminal);
+  ///   3. a marca automatica dos 30 dias do v974 (removida no v975).
+  ///
+  /// A republicacao do v974 publicava TUDO o que estava nessa lista e nao
+  /// estava no relay, tratando como decisao do admin. Resultado: resolucao
+  /// FABRICADA assinada pela chave do admin, decidindo dinheiro que ninguem
+  /// decidiu.
+  ///
+  /// Aqui so entra o que o admin decidiu de fato, com os dados completos
+  /// para republicar igual ao original.
+  static const String _adminDecisionsKey = 'admin_dispute_decisions';
+
+  /// Grava uma decisao REAL do admin (chamado no momento em que ele resolve).
+  Future<void> saveAdminDecision({
+    required String orderId,
+    required String resolution,
+    String? userPubkey,
+    String? providerId,
+    String? notes,
+    bool semCulpado = false,
+  }) async {
+    if (_prefs == null) await init();
+    // So decisao de verdade. 'cancelled' e marca automatica, nao decisao.
+    if (resolution != 'resolved_user' && resolution != 'resolved_provider') {
+      return;
+    }
+    final raw = _prefs?.getString(_adminDecisionsKey) ?? '{}';
+    Map<String, dynamic> all;
+    try {
+      all = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      all = <String, dynamic>{};
+    }
+    all[orderId] = {
+      'orderId': orderId,
+      'resolution': resolution,
+      'userPubkey': userPubkey,
+      'providerId': providerId,
+      'notes': notes,
+      if (semCulpado) 'semCulpado': true,
+      'decidedAt': DateTime.now().toIso8601String(),
+    };
+    await _prefs?.setString(_adminDecisionsKey, jsonEncode(all));
+    broLog('[v975] decisao do admin gravada para '
+        '${orderId.length >= 8 ? orderId.substring(0, 8) : orderId} '
+        '($resolution)');
+  }
+
+  /// v975: quais decisoes do admin precisam ser republicadas. PURA.
+  ///
+  /// ## Por que existe
+  ///
+  /// O v974 publicava tudo o que estava em `resolved_dispute_orderIds` e nao
+  /// estava no relay ? inclusive backfill e marca automatica, virando
+  /// `'cancelled'`. Isso decidia dinheiro que ninguem decidiu.
+  ///
+  /// Aqui a selecao e explicita e testavel:
+  /// - fonte: SO `admin_dispute_decisions` (decisao real);
+  /// - so `resolved_user` / `resolved_provider`;
+  /// - se a busca no relay falhou, NAO republica nada (lista vazia faria o
+  ///   `difference` ser tudo).
+  static List<Map<String, dynamic>> selecionarParaRepublicar({
+    required List<Map<String, dynamic>> decisoes,
+    required Set<String> relayResolvedIds,
+    required bool relayFetchOk,
+  }) {
+    if (!relayFetchOk) return const [];
+    return decisoes.where((d) {
+      final orderId = d['orderId'] as String? ?? '';
+      final resolution = d['resolution'] as String? ?? '';
+      if (orderId.isEmpty) return false;
+      if (resolution != 'resolved_user' &&
+          resolution != 'resolved_provider') {
+        return false;
+      }
+      return !relayResolvedIds.contains(orderId);
+    }).toList();
+  }
+
+  /// v975: desfaz as marcas que a regra dos 30 dias do v974 criou.
+  ///
+  /// O v974 gravava `cancelled` para qualquer disputa aberta ha mais de 30
+
+  /// Aqui removemos essas entradas: `cancelled` SEM decisao real do admin.
+  ///
+  /// Retorna quantas foram removidas.
+  Future<int> undoFabricatedCancellations({
+    required Set<String> ordensCanceladas,
+  }) async {
+    if (_prefs == null) await init();
+    final existing = _prefs?.getStringList(_resolvedDisputesKey) ?? [];
+    if (existing.isEmpty) return 0;
+
+    final decisoes = await getAdminDecisions();
+    final comDecisaoReal = decisoes.map((d) => d['orderId']).toSet();
+
+    final manter = <String>[];
+    var removidas = 0;
+    for (final e in existing) {
+      final parts = e.split('|');
+      final orderId = parts.first;
+      final resolution = parts.length > 1 ? parts.last : '';
+      // v980: so remove a marca FABRICADA. A marca do v974 era de disputa
+      // que continuou `disputed` (a ordem nunca virou cancelled). Se a ordem
+      // ESTA cancelled, a marca pode ser backfill legitimo ? mantem.
+      final fabricada = resolution == 'cancelled' &&
+          !comDecisaoReal.contains(orderId) &&
+          !ordensCanceladas.contains(orderId);
+      if (fabricada) {
+        removidas++;
+        continue;
+      }
+      manter.add(e);
+    }
+    if (removidas == 0) return 0;
+    await _prefs?.setStringList(_resolvedDisputesKey, manter);
+    broLog('[v975] $removidas marca(s) de cancelamento fabricada removida(s)');
+    return removidas;
+  }
+
+  /// Todas as decisoes REAIS do admin.
+  Future<List<Map<String, dynamic>>> getAdminDecisions() async {
+    if (_prefs == null) await init();
+    final raw = _prefs?.getString(_adminDecisionsKey) ?? '{}';
+    try {
+      final all = jsonDecode(raw) as Map<String, dynamic>;
+      return all.values.cast<Map<String, dynamic>>().toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
   
   /// Marca um orderId como disputa resolvida localmente
   Future<void> markDisputeResolved(String orderId, String resolution) async {

@@ -12,9 +12,12 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../config.dart';
 import 'api_service.dart';
 import '../models/order.dart';
+import 'event_signature_cache.dart';
 import 'nip04_service.dart';
 import 'nip44_service.dart';
+import 'tor_service.dart';
 import '../utils/image_compress.dart';
+import '../utils/proof_payload.dart';
 
 /// Serviço para publicar e buscar ordens via Nostr Relays
 /// 
@@ -64,6 +67,271 @@ class NostrOrderService {
   // O timer de provider é 45s, então cache sobrevive entre ciclos
   // Cache é invalidado em escritas (_statusUpdatesCache = null), então dados mutados são sempre frescos
   static const _statusUpdatesCacheTtlSeconds = 40;
+
+  /// v950: `since` incremental da busca de status.
+  ///
+  /// Antes: sempre 14 dias completos -> ~18 MB por ciclo (medido pelo
+  /// auditor: 494 eventos, 40 com foto de ~90 KB, x 7 relays x 2 buscas).
+  /// No celular isso nao termina em 5s, por isso voltava 0 eventos.
+  ///
+  /// Agora: ultimo sucesso menos 15 min de folga (clock skew + evento
+  /// atrasado). Os 14 dias completos so na primeira vez da sessao.
+  ///
+  /// Falha total NAO avanca o since (senao um ciclo ruim esconderia
+  /// eventos para sempre).
+  /// v954: `since` POR RELAY. Cada relay avanca o seu so quando respondeu
+  /// de verdade (EOSE). Um relay fora do ar nao pode fazer o app pular
+  /// eventos daquela janela.
+  static final Map<String, int> _statusUpdatesSinceByRelay = {};
+
+  /// v983 [P1]: mapa ACUMULADO da sessão (`orderId -> update mais novo`).
+  ///
+  /// ## Por que isto é obrigatório junto com o `since` incremental
+  ///
+  /// Antes do v983 o `since` nunca avançava (o timeout de 5 s descartava tudo
+  /// antes do EOSE), então cada ciclo baixava 14 dias e o mapa substituído
+  /// (`_statusUpdatesCache = updates`) sempre tinha tudo.
+  ///
+  /// Agora que o `since` avança de verdade, cada ciclo traz só a janela
+  /// recente (último sucesso - 1 h de folga). Se o mapa continuasse sendo
+  /// SUBSTITUÍDO, quem consome perderia o status das ordens mais antigas —
+  /// ordem `completed` de ontem voltaria a aparecer como `pending`.
+  ///
+  /// Regra: mesclar por `created_at` (mais novo vence), preservando prova e
+  /// invoice como o acumulador v406 já faz. Tem o MESMO tempo de vida do
+  /// `_statusUpdatesSinceByRelay` (os dois são static): since avançado com
+  /// mapa vazio = perda de status.
+  static final Map<String, Map<String, dynamic>> _statusUpdatesAccumulated =
+      {};
+
+  /// v983: expõe o acumulado para teste.
+  @visibleForTesting
+  static Map<String, Map<String, dynamic>> get debugAccumulatedForV983 =>
+      Map.unmodifiable(_statusUpdatesAccumulated);
+
+  /// v983: mescla [novos] no acumulado e devolve o acumulado.
+  ///
+  /// Função pura sobre o estado estático, extraída para poder ser testada
+  /// sem rede. Regras:
+  /// - `created_at` mais novo vence;
+  /// - `cancelled` nunca é sobrescrito (estado terminal);
+  /// - prova/invoice/billCode do evento mais completo são preservados.
+  @visibleForTesting
+  static Map<String, Map<String, dynamic>> mergeAccumulatedForV983(
+    Map<String, Map<String, dynamic>> novos,
+  ) {
+    for (final entry in novos.entries) {
+      final orderId = entry.key;
+      final novo = entry.value;
+      final atual = _statusUpdatesAccumulated[orderId];
+
+      if (atual == null) {
+        _statusUpdatesAccumulated[orderId] = Map<String, dynamic>.from(novo);
+        continue;
+      }
+
+      // v983 [STATUS]: mesma regra do ciclo normal (`_isStatusProgression`).
+      //
+
+
+      // das 21:08, e o acumulado regredia `completed` -> `accepted`.
+      //
+      // Agora: `cancelled` é terminal e nenhum status regride na
+      // `statusOrder`. Um update mais novo só troca o status se for
+      // progressão; os campos de prova continuam sendo mesclados.
+      final statusAtual = atual['status'] as String? ?? '';
+      final statusNovo = novo['status'] as String? ?? '';
+      final podeTrocarStatus = statusNovo.isEmpty ||
+          statusNovo == statusAtual ||
+          _isStatusProgression(statusNovo, statusAtual);
+
+      final atualTs = atual['created_at'] as int? ?? 0;
+      final novoTs = novo['created_at'] as int? ?? 0;
+
+      if (novoTs >= atualTs) {
+        // O novo é mais recente: ele manda no status, mas herda os campos de
+        // prova que só o evento antigo tinha (o mais novo pode ser um
+        // republish sem comprovante).
+        final merged = Map<String, dynamic>.from(novo);
+        // v983 [STATUS]: status só avana; prova sempre mescla.
+        if (!podeTrocarStatus) {
+          merged['status'] = atual['status'];
+        }
+        for (final campo in const [
+          'proofImage',
+          'proofImage_nip44',
+          'encryption',
+          'providerInvoice',
+          'completedAt',
+          'proofAuthorPubkey',
+          'billCode_nip44',
+        ]) {
+          merged[campo] ??= atual[campo];
+        }
+        // v1010 (D3): candidatos de código por remetente — união dos dois.
+        final candAtual = atual['billCodeCandidates'];
+        final candNovo = novo['billCodeCandidates'];
+        if (candAtual is Map || candNovo is Map) {
+          merged['billCodeCandidates'] = <String, String>{
+            ...?((candAtual as Map?)?.map((k, v) => MapEntry(k.toString(), v.toString()))),
+            ...?((candNovo as Map?)?.map((k, v) => MapEntry(k.toString(), v.toString()))),
+          };
+        }
+        _statusUpdatesAccumulated[orderId] = merged;
+      } else {
+        // O acumulado é mais recente: só completa o que falta nele.
+        for (final campo in const [
+          'proofImage',
+          'proofImage_nip44',
+          'encryption',
+          'providerInvoice',
+          'completedAt',
+          'proofAuthorPubkey',
+          'billCode_nip44',
+        ]) {
+          atual[campo] ??= novo[campo];
+        }
+        final candAtual = atual['billCodeCandidates'];
+        final candNovo = novo['billCodeCandidates'];
+        if (candNovo is Map) {
+          atual['billCodeCandidates'] = <String, String>{
+            ...?((candAtual as Map?)?.map((k, v) => MapEntry(k.toString(), v.toString()))),
+            ...?candNovo.map((k, v) => MapEntry(k.toString(), v.toString())),
+          };
+        }
+      }
+    }
+    return _statusUpdatesAccumulated;
+  }
+
+  /// v983: limpa o acumulado (teste e logout).
+  @visibleForTesting
+  static void debugResetAccumulatedForV983() =>
+      _statusUpdatesAccumulated.clear();
+
+  /// v1010 (D3): candidatos de código cifrado por remetente.
+  ///
+  /// A "vaga" do billCode era uma só: o último evento processado vencia.
+  /// Qualquer chave cifra um "código" para o provedor (orderId e provedor são
+  /// públicos) e o último a chegar travava o provedor com uma conta que não é
+  /// a do comprador. Aqui cada remetente tem seu candidato e a escolha prefere
+  /// o assinado pelo comprador conhecido.
+  @visibleForTesting
+  static Map<String, String> candidatosDeCodigo(Map<String, dynamic> update) {
+    final raw = update['billCodeCandidates'];
+    final out = <String, String>{};
+    if (raw is Map) {
+      for (final e in raw.entries) {
+        final k = e.key.toString().toLowerCase();
+        final v = e.value;
+        if (RegExp(r'^[0-9a-f]{64}$').hasMatch(k) && v is String && v.isNotEmpty) {
+          out[k] = v;
+        }
+      }
+    }
+    final blob = update['billCode_nip44'];
+    final sender = (update['billCode_senderPubkey'] as String? ?? '').toLowerCase();
+    if (blob is String && blob.isNotEmpty && RegExp(r'^[0-9a-f]{64}$').hasMatch(sender)) {
+      out.putIfAbsent(sender, () => blob);
+    }
+    return out;
+  }
+
+  /// v1010 (D3): escolhe o código do comprador conhecido; sem ele, o último.
+  @visibleForTesting
+  static ({String blob, String sender})? escolherCodigoDoComprador(
+      Map<String, dynamic> update, String? comprador) {
+    final candidatos = candidatosDeCodigo(update);
+    final dono = (comprador ?? '').toLowerCase();
+    if (dono.isNotEmpty && candidatos.containsKey(dono)) {
+      return (blob: candidatos[dono]!, sender: dono);
+    }
+    final blob = update['billCode_nip44'];
+    final sender = (update['billCode_senderPubkey'] as String? ?? '').toLowerCase();
+    if (blob is String && blob.isNotEmpty && sender.isNotEmpty) {
+      return (blob: blob, sender: sender);
+    }
+    if (candidatos.isNotEmpty) {
+      final ultimo = candidatos.entries.last;
+      return (blob: ultimo.value, sender: ultimo.key);
+    }
+    return null;
+  }
+
+  /// v1010 (D3): registra um candidato de código sem deixar um estranho
+  /// apagar o do comprador. Devolve o mapa atualizado.
+  @visibleForTesting
+  static Map<String, dynamic> registrarCandidatoDeCodigo(
+    Map<String, dynamic> update,
+    String blob,
+    String? sender,
+  ) {
+    final s = (sender ?? '').toLowerCase();
+    final candidatos = candidatosDeCodigo(update);
+    if (RegExp(r'^[0-9a-f]{64}$').hasMatch(s)) {
+      candidatos[s] = blob;
+    }
+    final out = Map<String, dynamic>.from(update);
+    out['billCodeCandidates'] = candidatos;
+    out['billCode_nip44'] = blob;
+    out['billCode_senderPubkey'] = sender;
+    return out;
+  }
+
+  // v958: REMOVIDO o mapa estatico `_lastRelayEoseOk`.
+  //
+  // O auditor provou que ele era compartilhado entre buscas DIFERENTES:
+  // qualquer busca que recebesse EOSE gravava no mapa, e a busca `#p`
+  // (que usa `_fetchMultipleFromRelay`) decidia com a confirmacao da
+  // busca de status. Resultado: o `since` da `#p` avancava sem ela ter
+  // recebido nada.
+  //
+  // Agora cada funcao devolve o proprio sinal de EOSE.
+
+  /// v956: `since` por relay para `fetchOrderUpdatesForUser`.
+  ///
+  /// Mesma regra do `_statusUpdatesSinceByRelay`: so avanca quando o relay
+  /// respondeu de verdade (EOSE).
+  static final Map<String, int> _orderUpdatesSinceByRelay = {};
+
+  static int _orderUpdatesSinceForRelay(String relay) {
+    final last = _orderUpdatesSinceByRelay[relay];
+    if (last == null) {
+      // Primeira vez: 14 dias completos.
+      final d = DateTime.now().subtract(const Duration(days: 14));
+      return (d.millisecondsSinceEpoch / 1000).floor();
+    }
+    return last - _statusUpdatesSinceSlackSec;
+  }
+
+  /// v950: exp?e a busca de status para teste (relay local).
+  @visibleForTesting
+  Future<Map<String, Map<String, dynamic>>>
+      debugFetchAllOrderStatusUpdatesForV950() =>
+          _fetchAllOrderStatusUpdates();
+
+  /// v950: limpa o cache e o `since` entre testes.
+  @visibleForTesting
+  void debugResetStatusUpdatesCacheForV950() {
+    _statusUpdatesCache = null;
+    _statusUpdatesCacheTime = null;
+    _statusUpdatesSinceByRelay.clear();
+    _orderUpdatesSinceByRelay.clear();
+    // v983: o acumulado tem o mesmo tempo de vida do `since`.
+    _statusUpdatesAccumulated.clear();
+  }
+
+  /// v950b: limpa SO o cache (mantem o `since`) ? para testar o incremental.
+  @visibleForTesting
+  void debugResetCacheOnlyForV950() {
+    _statusUpdatesCache = null;
+    _statusUpdatesCacheTime = null;
+  }
+
+  /// Folga para tras no `since` incremental.
+  /// v954: folga de 1h (era 15 min). O `since` filtra pelo relogio de quem
+  /// publicou; um celular com relogio atrasado perderia o evento.
+  static const _statusUpdatesSinceSlackSec = 60 * 60;
   // CORREÇÃO v1.0.129: Lock para evitar chamadas simultâneas de _fetchAllOrderStatusUpdates
   // Quando 3 funções chamam em paralelo, a primeira faz o fetch real,
   // as outras esperam pelo mesmo resultado sem criar novas conexões
@@ -78,7 +346,95 @@ class NostrOrderService {
   // handler só re-envia se o autor for o provedor da ordem.
   final Map<String, String> _pendingRepublishRequestAuthors = {};
   Map<String, String> get pendingRepublishRequestAuthors => Map.unmodifiable(_pendingRepublishRequestAuthors);
-  void clearRepublishRequests() { _pendingRepublishRequests.clear(); _pendingRepublishRequestAuthors.clear(); }
+
+  /// v983 [P6]: pedidos de republicação já REJEITADOS, por `orderId`.
+  ///
+  /// ## O laço medido no aparelho
+  ///
+
+  /// por mais de 20 minutos. O `fetchOrderUpdatesForUser` re-adicionava o
+  /// pedido na fila a cada sync, o handler rejeitava (autor ≠ provedor da
+  /// ordem) e removia — e o próximo sync re-adicionava. Trabalho inútil e
+  /// log spam a cada ciclo.
+  ///
+  /// Agora o pedido rejeitado fica marcado e não volta para a fila. A marca
+  /// expira em [_republishRejectedTtl] para o caso de o provedor da ordem
+  /// mudar (cura de `providerId`).
+  static final Map<String, DateTime> _republishRejected = {};
+  static const Duration _republishRejectedTtl = Duration(hours: 6);
+
+  /// v983 [P6]: `true` se este pedido já foi rejeitado e ainda está no prazo.
+  bool isRepublishRequestRejected(String orderId) {
+    final at = _republishRejected[orderId];
+    if (at == null) return false;
+    if (DateTime.now().difference(at) > _republishRejectedTtl) {
+      _republishRejected.remove(orderId);
+      return false;
+    }
+    return true;
+  }
+
+  /// v983 [P6]: marca o pedido como rejeitado (não volta para a fila).
+  void markRepublishRequestRejected(String orderId) {
+    _republishRejected[orderId] = DateTime.now();
+  }
+
+  @visibleForTesting
+  void debugResetRepublishRejectedForV983() => _republishRejected.clear();
+
+  void clearRepublishRequests() {
+    _pendingRepublishRequests.clear();
+    _pendingRepublishRequestAuthors.clear();
+    _pendingRepublishRequestCreatedAt.clear();
+  }
+
+  /// v1004: `created_at` do pedido de republicação JÁ ATENDIDO, por ordem.
+  ///
+  /// O pedido do provedor fica no relay por 7 dias (NIP-40) e o sync o relê
+  /// a cada ciclo. Sem isto o comprador republicava `completed` a cada ~45 s
+
+  /// sem o preimage apagava a prova de entrega. Pedido NOVO do provedor
+  /// (`created_at` maior) é atendido de novo.
+  static final Map<String, int> _republishAtendido = {};
+  final Map<String, int> _pendingRepublishRequestCreatedAt = {};
+
+  bool _republishJaAtendido(String orderId, int createdAt) {
+    final ts = _republishAtendido[orderId];
+    return ts != null && createdAt <= ts;
+  }
+
+  /// v1004: marca como atendidos os pedidos tratados neste ciclo.
+  void markRepublishRequestsHandled(List<String> orderIds) {
+    for (final id in orderIds) {
+      final ts = _pendingRepublishRequestCreatedAt[id];
+      if (ts != null) _republishAtendido[id] = ts;
+    }
+  }
+
+  @visibleForTesting
+  void debugResetRepublishHandledForV1004() => _republishAtendido.clear();
+
+  /// v1004: o mesmo caminho do sync para o pedido de republicação (teste).
+  @visibleForTesting
+  void debugReceberPedidoDeRepublicacaoForV1004(
+      String orderId, String autor, int createdAt) {
+    _receberPedidoDeRepublicacao(orderId, autor, createdAt);
+  }
+
+  void _receberPedidoDeRepublicacao(String orderId, String? autor, int createdAt) {
+    // v983 [P6]: pedido já rejeitado não volta para a fila.
+    // Antes, o sync re-adicionava a cada ~23 s e o handler
+    // rejeitava de novo — laço medido por 20+ minutos.
+    if (isRepublishRequestRejected(orderId)) return;
+    if (_republishJaAtendido(orderId, createdAt)) return; // v1004
+    if (!_pendingRepublishRequests.contains(orderId)) {
+      _pendingRepublishRequests.add(orderId);
+    }
+    final anterior = _pendingRepublishRequestCreatedAt[orderId] ?? 0;
+    if (createdAt > anterior) _pendingRepublishRequestCreatedAt[orderId] = createdAt;
+    if (autor != null) _pendingRepublishRequestAuthors[orderId] = autor; // v774
+    broLog('📩 fetchOrderUpdatesForUser: bro_republish_request recebido para ${orderId.substring(0, 8)}');
+  }
 
   /// v811 Fix 3: remove apenas os pedidos já processados (o provider processa
   /// no máximo 2 por ciclo para caber no timeout externo de 15s; o resto fica
@@ -87,6 +443,7 @@ class NostrOrderService {
     _pendingRepublishRequests.removeWhere(orderIds.contains);
     for (final id in orderIds) {
       _pendingRepublishRequestAuthors.remove(id);
+      _pendingRepublishRequestCreatedAt.remove(id);
     }
   }
 
@@ -240,27 +597,34 @@ class NostrOrderService {
   // resultados de todos os relays (não descarta nada), isso só aumenta a
   // cobertura — a redundância é mantida. Publicar nele também ajuda o
   // coordinator a indexar as ordens/eventos do Bro.
-  final List<String> _relays = [
-    // v695: ordem importa para take(3) — os saudáveis primeiro. damus nos
-    // 503ava e nos.lol morre direto: eles na frente = toda busca pagava 5s de
-    // timeout à toa (lista de Disponíveis lenta — reclamação da Carol 04/11).
-    'wss://apexcord.duckdns.org',
-    // v732: segundo relay PRÓPRIO, na Fly (não depende da Oracle). Criado depois
-    // do incidente 06-07/11 em que o apexcord ficou ~24h fora e PERDEU eventos
-    // (relays não sincronizam entre si — quem publicou na janela ficou só nos
-    // relays públicos). Dois relays próprios = um segura o tráfego do outro.
-    'wss://bro-relay2.fly.dev',
-    'wss://relay.primal.net',
-    // v799: damus e nos.lol DE VOLTA como redundância. O v797 removeu baseado
-    // em probe do PC do revisor — mas alcance de relay é POR REDE: no celular
-    // da Carol só o damus respondia e a remoção zerou o quórum do fail-closed
-    // v791 (aceite bloqueado 0/3, 15/11). Morto pra uns ≠ morto pra todos:
-    // eles ficam por último — tentativa aditiva, não custam nada pra quem tem
-    // os 3 saudáveis, e salvam quem não tem. O remédio certo pra lentidão é
-    // probe por dispositivo (v791 relay health), não tesoura na lista.
-    'wss://relay.damus.io',
-    'wss://nos.lol',
-  ];
+  /// v964: lista padrao, estatica, para a checagem de saude poder ser
+  /// estatica (ela roda antes de existir instancia em alguns caminhos).
+  /// Manter em sincronia com [_relays].
+  /// Ordem importa para `take(3)`: os saudaveis primeiro.
+  ///
+  /// v695: damus nos 503ava e nos.lol morre direto ? eles na frente faziam
+  /// toda busca pagar 5s de timeout a toa (lista de Disponiveis lenta,
+
+  ///
+  /// v732: segundo relay PROPRIO, na Fly (nao depende da Oracle). Criado
+  /// depois do incidente 06-07/11 em que o apexcord ficou ~24h fora e PERDEU
+  /// eventos (relays nao sincronizam entre si ? quem publicou na janela ficou
+  /// so nos publicos). Dois proprios = um segura o trafego do outro.
+  ///
+  /// v799: damus e nos.lol DE VOLTA como redundancia. O v797 removeu baseado
+  /// em probe do PC do revisor ? mas alcance de relay e POR REDE: no celular
+
+  /// v791 (aceite bloqueado 0/3, 15/11). Morto pra uns != morto pra todos:
+  /// eles ficam por ultimo ? tentativa aditiva, nao custam nada pra quem tem
+  /// os 3 saudaveis, e salvam quem nao tem. O remedio certo pra lentidao e
+  /// probe por dispositivo (v791 relay health), nao tesoura na lista.
+  /// Fonte única: AppConfig.orderRelays (em TEST_ENV vira só o relay local).
+  static List<String> get _relaysPadrao => AppConfig.orderRelays;
+
+  /// v965: a lista de trabalho nasce da padrao. Antes eram duas listas
+  /// escritas a mao, e a checagem de "todos mortos" usava a estatica ?
+  /// mudar uma e esquecer a outra daria veredito errado.
+  final List<String> _relays = [...AppConfig.orderRelays];
 
   // v701: versão REAL do app nos eventos — suporte/forense sem suposição
   // ("qual versão ele tinha?" agora tem resposta nos relays; o mentor pediu
@@ -281,10 +645,7 @@ class NostrOrderService {
   // Não são usados para publicação, apenas para leitura de emergência
   // v653: Apex cord promovido para o conjunto principal; removido daqui p/ não
   // duplicar consultas (já está em _relays).
-  static const List<String> _fallbackRelays = [
-    'wss://relay.nostr.band',
-    'wss://nostr.mom',
-  ];
+  static List<String> get _fallbackRelays => AppConfig.fallbackRelays;
 
   // Kind para ordens Bro (usando addressable event para poder atualizar)
   static const int kindBroOrder = 30078;
@@ -339,6 +700,31 @@ class NostrOrderService {
     return content['billCode']?.toString() ?? '';
   }
 
+  /// v1005: providerId de um evento de status.
+  ///
+  /// O autor do evento só É o provedor em `bro_accept`/`bro_complete`. Em
+  /// `bro_order_update` o autor pode ser o COMPRADOR — é o que acontece no
+  /// `payment_received` publicado por `_onPaymentReceived` (updateOrderStatus
+  /// sem providerId). O fallback `?? event['pubkey']` carimbava a npub do
+  /// comprador como provedor; `trocaDeProvedorAutorizada` autorizava (primeiro
+  /// preenchimento) e o billcode era bloqueado com "providerId == eu"
+
+  String? _providerIdDoEvento(
+    Map<String, dynamic> content,
+    Map<String, dynamic> event,
+  ) {
+    final doContent = content['providerId'] as String?;
+    if (doContent != null && doContent.isNotEmpty) return doContent;
+    final tipo = content['type'] as String?;
+    final kind = event['kind'] as int?;
+    final autorEhProvedor = tipo == 'bro_accept' ||
+        tipo == 'bro_complete' ||
+        kind == kindBroAccept ||
+        kind == kindBroComplete;
+    if (!autorEhProvedor) return null;
+    return event['pubkey'] as String?;
+  }
+
   /// Publica uma ordem nos relays (raw)
   Future<String?> _publishOrderRaw({
     required String privateKey,
@@ -352,7 +738,6 @@ class NostrOrderService {
     required double platformFee,
     required double total,
     String currency = 'BRL',
-    Map<String, dynamic>? metadata,
   }) async {
     try {
       final keychain = Keychain(privateKey);
@@ -384,8 +769,15 @@ class NostrOrderService {
         'platformFee': platformFee,
         'total': total,
         'status': 'pending',
-        'createdAt': DateTime.now().toIso8601String(),
-        if (metadata != null) 'metadata': metadata,
+        // FIX 14/dez (D10): UTC com sufixo Z. Antes era hora local sem fuso
+
+        // 3h de diferença. Afetava métricas, ordenação e o corte de 10 dias.
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+        // v1003: SEM `metadata`. O evento é público e nenhum leitor usa esse
+        // campo, mas ele levava o que a ordem tivesse guardado — inclusive o
+        // comprovante ABERTO (`proofImage`/`paymentProof`, ~58 KB cada) e o
+        // cifrado. Varredura de 09/12 no apexcord: 79 ordens de 15 usuários
+        // com o comprovante legível por qualquer um (builds até 05/12).
       });
 
       // Criar evento Nostr
@@ -406,15 +798,45 @@ class NostrOrderService {
       );
 
       
-      // Publicar em todos os relays EM PARALELO
+      // v983 [P4]: publicar em paralelo e devolver no PRIMEIRO OK.
+      //
+      // O auditor mediu: o evento chegou no apexcord em 0,17 s, mas o app
+      // esperava os 5 relays (nos.lol morto) e desistia aos 10 s. Marcava
+      // `eventId = null` e republicava — a mesma ordem saiu 5x em 25 s.
+      //
+      // Agora o `createOrder` recebe o eventId assim que UM relay confirma.
+      // Os demais continuam em background (o evento ja foi enviado a todos).
+      final futures = _relays
+          .map((relay) => _publishToRelay(relay, event).catchError((e) {
+                broLog('❌ _publishOrderRaw: relay $relay failed: $e');
+                return false;
+              }))
+          .toList();
+
+      var anyOk = false;
+      final pending = List<Future<bool>>.from(futures);
+      while (pending.isNotEmpty && !anyOk) {
+        final done = await Future.any(pending.map((f) async {
+          try {
+            return MapEntry(f, await f);
+          } catch (_) {
+            return MapEntry(f, false);
+          }
+        }));
+        if (done.value) anyOk = true;
+        pending.remove(done.key);
+      }
+
+      if (anyOk) {
+        broLog('📡 _publishOrderRaw: ${orderId.substring(0, 8)} published (primeiro OK)');
+        return event.id;
+      }
+
+      // Nenhum OK ainda: esperar o resto antes de declarar falha.
       final results = await Future.wait(
-        _relays.map((relay) => _publishToRelay(relay, event).catchError((e) {
-          broLog('❌ _publishOrderRaw: relay $relay failed: $e');
-          return false;
-        })),
+        futures.map((f) => f.catchError((_) => false)),
       );
       final successCount = results.where((r) => r).length;
-
       broLog('📡 _publishOrderRaw: ${orderId.substring(0, 8)} published to $successCount/${_relays.length} relays');
       return successCount > 0 ? event.id : null;
     } catch (e) {
@@ -524,8 +946,16 @@ class NostrOrderService {
       );
 
       // Publicar em PARALELO para ser mais rápido
+      //
+      // v983 [P4]: relay MORTO (v961) não entra. Medido no aparelho: o
+      // nos.lol estava fora e cada `updateOrderStatus` pagava o timeout dele
+      // (o AUTO-REPAIR publica 3 por ciclo + 4 completions = 7 publicações
+      // x 5 relays). O sync ia a 52 s.
+      final relaysVivos = _relays.where((r) => !_isRelayDead(r)).toList();
+      final alvos = relaysVivos.isEmpty ? _relays : relaysVivos;
+
       final results = await Future.wait(
-        _relays.map((relay) async {
+        alvos.map((relay) async {
           try {
             final success = await _publishToRelay(relay, event);
             if (success) return true;
@@ -707,8 +1137,6 @@ class NostrOrderService {
           connectTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 8),
         ));
-        // v747 (auditoria B3): assina NIP-98 — o backend passa a exigir quando
-        // BILLCODE_FALLBACK_AUTH=required (2 fases, padrão v566/v615).
         final headers = await nip98Headers(
           url: '${AppConfig.defaultBackendUrl}/billcode-fallback',
           method: 'POST',
@@ -761,24 +1189,85 @@ class NostrOrderService {
   /// all racing with a 5s per-relay timeout. Cross-relay dedup via seenIds
   /// guarantees no duplicates. The 15s status-update cache + Completer lock
   /// (added in v126/v129) prevents the WebSocket fan-out that hurt before.
+  /// v906: timeout de leitura de relay.
+  ///
+  /// ## O problema (medido no aparelho, não suposto)
+  ///
+  /// A hierarquia de timeouts estava INVERTIDA. O chamador
+  /// (`_fetchProviderOrdersRaw`) usava 5s, mas a função interna
+  /// (`_fetchFromRelayWithSince`) só completa em 8s (timer) ou 10s
+  /// (timeout de segurança). O chamador SEMPRE cortava antes.
+  ///
+  /// Prova nos logs do aparelho, mesma rodada, em ordem:
+  ///   19:59:23.410  [v900] apexcord: 5004ms #p=0 auth=0 (timeout 5000ms)
+  ///   19:59:23.410  [v899] orderIdsFromAccepts=0
+  ///   19:59:28.038  [v902] apexcord: raw=13 evtMatch=12 eose=1 aceitos=12
+  ///   19:59:31.155  [v902] primal:   raw=64 evtMatch=64 eose=0 aceitos=64
+  ///
+  /// Os eventos CHEGAM e o EOSE CHEGA — 5 a 8 segundos depois do REQ, ou seja,
+  /// DEPOIS de o chamador já ter desistido e devolvido lista vazia.
+  ///
+  /// Um probe em Node.js do PC mediu EOSE em 558–1316ms nos mesmos relays.
+  /// A diferença é o aparelho/rede, não o relay: no celular o handshake
+  /// WebSocket + entrega de 130–170 eventos leva 5–8s.
+  ///
+  /// ## A correção
+  ///
+  /// O chamador precisa de orçamento MAIOR que o interno, senão o interno
+  /// nunca tem chance de completar. Base de 12s (acima dos 10s internos).
+  /// Com Tor ativo, multiplica por 2 — o circuito SOCKS5 mediu 5–13s.
+  static Duration relayReadTimeout({Duration direct = const Duration(seconds: 12)}) {
+    if (!TorService.instance.usarTemposDoTor) return direct;
+    return Duration(milliseconds: direct.inMilliseconds * 2);
+  }
+
   Future<List<Map<String, dynamic>>> _fetchProviderOrdersRaw(String providerPubkey, {Set<String>? skipOrderIds}) async {
     final orders = <Map<String, dynamic>>[];
     final seenIds = <String>{};
     final orderIdsFromAccepts = <String>{};
+    final acceptTimes = <String, int>{}; // v996: orderId -> hora do MEU aceite (unix s)
+    // v1001: orderId -> comprador que o MEU aceite assinado nomeia.
+    final compradorDoAceite = <String, String>{};
+    // v1001: ordens cujo aceite só veio dos relays 4+ (damus, nos.lol).
+    final soForaDos3 = <String>{};
 
-    // Query all relays in parallel with per-relay 5s timeout.
+    // v996: hora do aceite com o mesmo clamp do v775.
+    int tsDoAceite(Map<String, dynamic> event, dynamic content) {
+      int ts = event['created_at'] as int? ?? 0;
+      final aa = DateTime.tryParse(content['acceptedAt'] as String? ?? '');
+      if (aa != null) {
+        final aaTs = aa.millisecondsSinceEpoch ~/ 1000;
+        if ((aaTs - ts).abs() <= 300) ts = aaTs;
+      }
+      return ts;
+    }
+
+    // v1001: começa junto com os 3 primeiros relays (não soma tempo).
+    final aceitesForaFuture = _buscarMeusAceitesForaDos3(providerPubkey);
+
+    // Query all relays in parallel with per-relay timeout (Tor-aware, v906).
+    //
+    // v906: o `.timeout()` do chamador foi REMOVIDO. Ele era redundante e
+    // destrutivo: `_fetchFromRelayWithSince` já garante término em ≤10s
+    // (timeout de segurança interno), mas o wrapper de 5s cortava antes e o
+    // `onTimeout: () => []` descartava os eventos que JÁ tinham chegado.
+    // Medido no aparelho: eventos chegavam em 5–8s e eram jogados fora.
     final relayTasks = _relays.take(3).map((relay) async {
       try {
         final results = await Future.wait([
           // 1. Ordens com tag #p do provedor
-          // v695: timeout 5s→3s — relay morto não segura a lista (os outros
-          // já responderam; o merge cobre a redundância).
           _fetchFromRelay(relay, kinds: [kindBroOrder], tags: {'#p': [providerPubkey]}, limit: 100)
-            .timeout(const Duration(seconds: 3), onTimeout: () => <Map<String, dynamic>>[])
             .catchError((_) => <Map<String, dynamic>>[]),
-          // 2. Eventos de aceitação/update/complete publicados por este provedor + disputas tagueadas
-          _fetchFromRelay(relay, kinds: [kindBroAccept, kindBroPaymentProof, kindBroComplete], authors: [providerPubkey], limit: 200)
-            .timeout(const Duration(seconds: 3), onTimeout: () => <Map<String, dynamic>>[])
+          // 2. Aceites publicados por este provedor.
+          //
+          // v1002: só kind 30079. Antes vinham também 30080/30081, e cada
+          // 30081 traz a foto do comprovante (~90 KB): medido em 09/12 no
+          // iPhone, 4,6 MB por ciclo nos 3 relays (80% fotos), a cada ~1 min
+          // no modo Bro. Só aceites: ~80 KB. Nada se perde: a ordem só é
+          // recuperada com aceite meu (v774, abaixo), e aceite fora destes 3
+          // relays vem da varredura v1001. O limite de 300 agora vale só
+          // para aceites (antes as fotos e updates disputavam o mesmo limite).
+          _fetchFromRelay(relay, kinds: [kindBroAccept], authors: [providerPubkey], limit: 300)
             .catchError((_) => <Map<String, dynamic>>[]),
         ]);
         return results;
@@ -788,6 +1277,11 @@ class NostrOrderService {
     }).toList();
 
     final perRelay = await Future.wait(relayTasks);
+
+    // v899: diagnóstico. Sem isso não dá para saber se o relay não respondeu,
+    // se respondeu sem eventos, ou se os eventos foram descartados no filtro.
+    broLog('🔬 [v899] _fetchProviderOrdersRaw: ${perRelay.length} relays, '
+        'por relay: ${perRelay.map((r) => "#p=${r[0].length}/auth=${r[1].length}").join(", ")}');
 
     // Merge results from ALL relays (cross-relay dedup via seenIds).
     for (final relayResults in perRelay) {
@@ -816,11 +1310,50 @@ class NostrOrderService {
           if (!isProviderEvidence) continue;
           final orderId = content['orderId'] as String?;
           if (orderId != null) orderIdsFromAccepts.add(orderId);
+          // v996: guarda a hora do aceite (mesmo clamp v775) para a ordem
+          // recuperada do relay não ficar sem acceptedAt.
+          if (orderId != null && eventType == 'bro_accept') {
+            final ts = tsDoAceite(event, content);
+            if (ts > 0) acceptTimes[orderId] = ts;
+            final comprador = content['userPubkey'];
+            if (event['pubkey'] == providerPubkey &&
+                comprador is String &&
+                comprador.isNotEmpty) {
+              compradorDoAceite[orderId] ??= comprador;
+            }
+          }
         } catch (_) {}
       }
     }
+
+    // v1001: aceites que só estão nos relays 4+ entram no mesmo caminho de
+    // recuperação (mesma checagem de corrida v774 logo abaixo).
+    final aceitesFora = await aceitesForaFuture;
+    for (final event in aceitesFora) {
+      // O relay pode ignorar o filtro `authors`: só vale o que eu assinei.
+      if (event['pubkey'] != providerPubkey) continue;
+      try {
+        final content = event['parsedContent'] ?? jsonDecode(event['content']);
+        if (content['type'] != 'bro_accept') continue;
+        final orderId = content['orderId'];
+        if (orderId is! String || orderId.isEmpty) continue;
+        if (orderIdsFromAccepts.add(orderId)) soForaDos3.add(orderId);
+        final ts = tsDoAceite(event, content);
+        if (ts > 0) acceptTimes[orderId] ??= ts;
+        final comprador = content['userPubkey'];
+        if (comprador is String && comprador.isNotEmpty) {
+          compradorDoAceite[orderId] ??= comprador;
+        }
+      } catch (_) {}
+    }
+    if (aceitesFora.isNotEmpty) {
+      broLog('🔬 [v1001] aceites nos relays 4+: ${aceitesFora.length}, '
+          'ordem(ns) só lá: ${soForaDos3.map((id) => id.length > 8 ? id.substring(0, 8) : id).join(", ")}');
+    }
     
     // Buscar ordens originais pelos IDs dos eventos de aceitação
+    broLog('🔬 [v899] _fetchProviderOrdersRaw: orderIdsFromAccepts=${orderIdsFromAccepts.length}, '
+        'jaVistos=${seenIds.length}, skip=${skipOrderIds?.length ?? 0}');
     if (orderIdsFromAccepts.isNotEmpty) {
       // vSEC-fix: pular ordens TERMINAIS já em cache local — não re-buscar no
       // relay (evita lentidão e dependência de evento que o relay pode ter podado).
@@ -836,31 +1369,80 @@ class NostrOrderService {
             batch.map((orderId) => fetchOrderFromNostr(orderId).catchError((_) => null)),
           );
 
+          // v928 [PERF]: buscar os accepts do lote EM PARALELO.
+          //
+          // Medido no aparelho: o loop sequencial levava ~40s POR LOTE
+          // (lote 0 as 00:06:08, lote 1 as 00:06:51). Cada
+          // fetchAllAcceptsForOrder consulta 7 relays com timeout de 8s.
+          // Com 16 ordens o _fetchProviderOrdersRaw nunca retornava antes do
+          // chamador desistir ? o historico do provedor vinha vazio.
+          //
+          // Em paralelo o tempo passa a ser o da ordem mais lenta, nao a soma.
+          final batchAccepts = await Future.wait(
+            batch.map((oid) => acceptsCache.putIfAbsent(oid, () => <String>[]).isNotEmpty
+                ? Future.value(acceptsCache[oid]!)
+                : fetchAllAcceptsForOrder(oid)
+                    // v930: o timeout interno de fetchAllAcceptsForOrder e 8s
+                    // (linha ~1024). O externo TEM que ser maior, senao corta
+                    // antes e devolve lista vazia ? era o que acontecia com 6s
+                    // (medido: accepts=0 para TODAS as ordens, mesmo com 2-4
+                    // accepts reais nos relays).
+                    // v935: com Tor cada busca pode levar ate 20s (7 relays
+                    // x 8s interno, circuito SOCKS5). 12s fixo cortava e a
+                    // ordem era pulada. relayReadTimeout ja dobra com Tor.
+                    .timeout(relayReadTimeout(direct: const Duration(seconds: 12)),
+                        onTimeout: () => <String>[])
+                    // v934: catchError OBRIGATORIO. Sem ele, uma excecao em
+                    // UMA ordem derrubava o Future.wait inteiro e o passo 3
+                    // perdia TODAS as ordens do lote (fail-closed virava
+                    // fail-total). Com catchError, a ordem problematica fica
+                    // com lista vazia e as outras seguem.
+                    .catchError((_) => <String>[])
+                    .then((a) { acceptsCache[oid] = a; return a; })),
+          );
+
           for (int j = 0; j < batchResults.length; j++) {
             final orderData = batchResults[j];
             if (orderData != null) {
               seenIds.add(batch[j]);
-              // v774 (auditoria A1): ter meu bro_accept no relay NÃO prova
-              // posse — prova só PARTICIPAÇÃO. Se eu perdi a corrida e o
-              // pós-check v656/v699 não rodou (fail-open/limite de lote), a
+              // v774 (auditoria A1): ter meu bro_accept no relay NAO prova
+              // posse ? prova so PARTICIPACAO. Se eu perdi a corrida e o
+              // pos-check v656/v699 nao rodou (fail-open/limite de lote), a
               // ordem voltava como "minha" e eu podia gerar invoice de ganho
               // SEM ter pago o Pix (mesma classe do 7b7542f8, via corrida).
-              // Fail-closed: sem dados de aceites → pula (re-tenta no próximo
-              // sync); canônico ≠ eu → pula (sou perdedor).
+              // Fail-closed: sem dados de aceites -> pula (re-tenta no proximo
+              // sync); canonico != eu -> pula (sou perdedor).
               final oid = batch[j];
-              final accepts = acceptsCache.putIfAbsent(oid, () => <String>[]).isNotEmpty
-                  ? acceptsCache[oid]!
-                  : (acceptsCache[oid] = await fetchAllAcceptsForOrder(oid)
-                      .timeout(const Duration(seconds: 10), onTimeout: () => <String>[]));
+              final accepts = batchAccepts[j];
               if (accepts.isEmpty) {
-                broLog('🛡️ v774: $oid sem aceites verificáveis — NÃO recuperando como minha (retry no próximo sync)');
+                broLog('\uD83D\uDEE1\uFE0F v774: $oid sem aceites verificaveis ? NAO recuperando como minha (retry no proximo sync)');
                 continue;
               }
               if (accepts.first != providerPubkey) {
-                broLog('🏁 v774: $oid — canônico é ${accepts.first.substring(0, 8)}, não eu. Corrida perdida, ordem não é minha.');
+                broLog('\uD83C\uDFC1 v774: $oid ? canonico e ${accepts.first.substring(0, 8)}, nao eu. Corrida perdida, ordem nao e minha.');
+                continue;
+              }
+              // v1001: o 30078 escolhido é o MAIS NOVO de qualquer autor com
+              // esse `d`. Para ordem que só volta pelos relays 4+, o comprador
+              // tem que ser o que o MEU aceite assinado nomeia; senão o evento
+              // não é a ordem que eu aceitei (o comprovante seria cifrado para
+              // outra pessoa no reenvio v1000).
+              final compradorDoMeuAceite = compradorDoAceite[oid];
+              if (soForaDos3.contains(oid) &&
+                  compradorDoMeuAceite != null &&
+                  orderData['userPubkey'] != compradorDoMeuAceite) {
+                broLog('🚫 v1001: $oid — o comprador no relay não é o do meu '
+                    'aceite. Não recupero.');
                 continue;
               }
               orderData['providerId'] = providerPubkey;
+              orderData['acceptedAt'] ??= acceptTimes[oid];
+              if (compradorDoMeuAceite != null) {
+                orderData['compradorNoMeuAceite'] = compradorDoMeuAceite;
+              }
+              if (soForaDos3.contains(oid)) {
+                broLog('🔬 [v1001] $oid recuperada — aceite só nos relays 4+');
+              }
               orders.add(orderData);
             }
           }
@@ -869,6 +1451,55 @@ class NostrOrderService {
     }
 
     return orders;
+  }
+
+  /// v1001: última varredura dos meus aceites nos relays 4+ (vale para o app
+  /// todo, não por tela).
+  static DateTime? _ultimaBuscaDeAceitesForaDos3;
+
+  /// v1001: o histórico do provedor roda a cada ~1 min no modo Bro; a
+  /// varredura extra não precisa (aceite antigo não muda).
+  static const Duration intervaloBuscaDeAceitesForaDos3 = Duration(minutes: 10);
+
+  @visibleForTesting
+  static void debugResetBuscaDeAceitesForaForV1001() =>
+      _ultimaBuscaDeAceitesForaDos3 = null;
+
+  /// v1001: MEUS aceites (30079) nos relays que o histórico não lia.
+  ///
+  /// `_fetchProviderOrdersRaw` só consulta `_relays.take(3)`. Ordem cujo
+  /// aceite ficou só no damus/nos.lol nunca voltava ao histórico do
+
+  /// medido em 09/12, era a única das 42 ordens do iPhone nessa situação.
+  ///
+  /// Só kind 30079 (~1 KB cada; um 30081 com a foto tem ~90 KB).
+  Future<List<Map<String, dynamic>>> _buscarMeusAceitesForaDos3(
+      String providerPubkey) async {
+    final relays = _relays.skip(3).where((r) => !_isRelayDead(r)).toList();
+    if (relays.isEmpty) return const [];
+    final agora = DateTime.now();
+    final ultima = _ultimaBuscaDeAceitesForaDos3;
+    if (ultima != null &&
+        agora.difference(ultima) < intervaloBuscaDeAceitesForaDos3) {
+      return const [];
+    }
+    _ultimaBuscaDeAceitesForaDos3 = agora;
+    final porRelay = await Future.wait(relays.map((relay) =>
+        _fetchFromRelayWithSinceEose(
+          relay,
+          kinds: [kindBroAccept],
+          authors: [providerPubkey],
+          limit: 300,
+        ).catchError(
+            (_) => (events: <Map<String, dynamic>>[], eose: false))));
+    // v1002: busca recusada (limite de leitura do damus) ou sem resposta não
+    // conta como varredura feita. Medido em 09/12: o damus recusava a maioria
+
+    final respondeu = porRelay.any((r) => r.eose || r.events.isNotEmpty);
+    if (!respondeu && identical(_ultimaBuscaDeAceitesForaDos3, agora)) {
+      _ultimaBuscaDeAceitesForaDos3 = ultima;
+    }
+    return [for (final r in porRelay) ...r.events];
   }
 
   /// v520: Return the Set of orderIds for which [providerPubkey] has a genuine
@@ -887,7 +1518,7 @@ class NostrOrderService {
         kinds: [kindBroAccept, kindBroPaymentProof, kindBroComplete],
         authors: [providerPubkey],
         limit: 300,
-      ).timeout(const Duration(seconds: 5), onTimeout: () => <Map<String, dynamic>>[])
+      ).timeout(relayReadTimeout(direct: const Duration(seconds: 12)), onTimeout: () => <Map<String, dynamic>>[])
        .catchError((_) => <Map<String, dynamic>>[]);
     }).toList();
     final perRelay = await Future.wait(relayTasks);
@@ -998,6 +1629,100 @@ class NostrOrderService {
     return accepts.map((e) => e['pubkey'] as String).toList();
   }
 
+  /// v983 [P2]: aceites de VÁRIAS ordens numa consulta por relay.
+  ///
+  /// ## O que o auditor mediu
+  ///
+  /// `syncProvider` checava aceites **ordem por ordem**, em lotes de 5, com
+  /// `fetchAllAcceptsForOrder` (7 relays × 8 s cada). Com 16 ordens pendentes
+  /// isso somava dezenas de segundos e a lista de Disponíveis só aparecia
+
+  ///
+  /// Aqui é UMA consulta por relay com todos os `#d` de uma vez
+  /// (`<id>_accept`), só nos relays vivos. O tempo passa a ser o do relay
+  /// mais lento, não a soma dos lotes.
+  ///
+  /// Devolve `orderId -> lista de pubkeys` (ordenada por `acceptedAt`).
+  /// Falha/timeout de um relay não esconde ordem: quem não aparecer fica
+  /// fora do mapa e o chamador trata como "sem aceite" (fail-open do v697).
+  Future<Map<String, List<String>>> fetchAcceptsForOrders(
+    List<String> orderIds,
+  ) async {
+    final out = <String, List<String>>{};
+    if (orderIds.isEmpty) return out;
+
+    final override = fetchAllAcceptsForOrderOverride;
+    if (override != null) {
+      for (final id in orderIds) {
+        final r = await override(id);
+        if (r.isNotEmpty) out[id] = r;
+      }
+      return out;
+    }
+
+    // Só os relays vivos (v961) — relay morto não paga timeout.
+    final allRelays = <String>[..._relays, ..._fallbackRelays]
+        .where((r) => !_isRelayDead(r))
+        .toList();
+    if (allRelays.isEmpty) return out;
+
+    final dTags = orderIds.map((id) => '${id}_accept').toList();
+    final results = await Future.wait(
+      allRelays.map((relay) async {
+        try {
+          final events = await _fetchFromRelay(
+            relay,
+            kinds: [kindBroAccept],
+            tags: {'#d': dTags},
+            limit: orderIds.length * 4,
+          ).timeout(relayReadTimeout(direct: const Duration(seconds: 8)),
+              onTimeout: () => <Map<String, dynamic>>[]);
+          return events;
+        } catch (_) {
+          return <Map<String, dynamic>>[];
+        }
+      }),
+    );
+
+    // orderId -> (pubkey -> menor sortKey)
+    final best = <String, Map<String, int>>{};
+    for (final events in results) {
+      for (final event in events) {
+        try {
+          final content = event['parsedContent'] ?? jsonDecode(event['content']);
+          if (content['type'] != 'bro_accept') continue;
+          final orderId = content['orderId'] as String?;
+          final pubkey = event['pubkey'] as String?;
+          final createdAt = event['created_at'] as int?;
+          if (orderId == null || pubkey == null || pubkey.isEmpty) continue;
+          if (!orderIds.contains(orderId)) continue;
+
+          // v679/v775: mesma chave canônica de fetchAllAcceptsForOrder —
+          // `acceptedAt` imutável, com clamp anti-relógio-errado.
+          var sortKey = createdAt ?? 0;
+          final acceptedAtStr = content['acceptedAt'] as String?;
+          if (acceptedAtStr != null) {
+            final parsed = DateTime.tryParse(acceptedAtStr);
+            if (parsed != null) {
+              final aaTs = (parsed.millisecondsSinceEpoch / 1000).round();
+              sortKey = ((aaTs - sortKey).abs() > 300) ? sortKey : aaTs;
+            }
+          }
+          final perOrder = best.putIfAbsent(orderId, () => {});
+          final prev = perOrder[pubkey];
+          if (prev == null || sortKey < prev) perOrder[pubkey] = sortKey;
+        } catch (_) {}
+      }
+    }
+
+    for (final entry in best.entries) {
+      final sorted = entry.value.entries.toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+      out[entry.key] = sorted.map((e) => e.key).toList();
+    }
+    return out;
+  }
+
   /// v702: mesma ordenação canônica (acceptedAt imutável), mas devolvendo os
   /// timestamps — a entrega do billCode precisa saber a IDADE do aceite mais
   /// novo pra respeitar a janela de propagação entre relays antes de decidir.
@@ -1012,7 +1737,7 @@ class NostrOrderService {
         kinds: [kindBroAccept],
         tags: {'#d': ['${orderId}_accept']},
         limit: 20,
-      ).timeout(const Duration(seconds: 8), onTimeout: () => <Map<String, dynamic>>[])
+      ).timeout(relayReadTimeout(direct: const Duration(seconds: 12)), onTimeout: () => <Map<String, dynamic>>[])
        .catchError((_) => <Map<String, dynamic>>[])),
     );
     final out = <Map<String, dynamic>>[];
@@ -1101,8 +1826,18 @@ class NostrOrderService {
           'createdAt': DateTime.fromMillisecondsSinceEpoch((r['createdAt'] as int) * 1000).toIso8601String(),
           'created_at': r['createdAt'],
           'acceptedAt': r['acceptedAt'],
-          'providerId': providerPubkey,
-          'userPubkey': '',
+          // FIX 14/dez (DIV-1): NÃO carimbar providerId com a pubkey consultada.
+          // O snapshot não sabe quem é o provedor — só que a ordem apareceu na
+          // consulta. Carimbar aqui fazia a compradora virar "provedora" da
+
+          // filtro `providerId == currentUser` descartava como self-order e o
+          // billcode nunca saía. O providerId real vem do bro_accept/relay.
+          'providerId': null,
+          // FIX 14/dez (DIV-2): userPubkey REAL do snapshot (backend agora envia).
+          // Sem isto vinha '' e o guard `order.userPubkey == providerPubkey` do
+          // _buildProviderOrdersFromRaw nunca disparava.
+          'userPubkey': r['userPubkey']?.toString() ?? '',
+          'fromSnapshot': true,
           'billCode': '',
           'type': 'watchtower_snapshot',
           // R5c: resultado da corrida (perdedor agora aparece na lista).
@@ -1133,7 +1868,14 @@ class NostrOrderService {
           'amount_brl': r['amountBrl'],
           'btcAmount': (r['amountSats'] is int) ? (r['amountSats'] as int) / 1e8 : null,
           'amount_sats': r['amountSats'],
+          // O índice indica disponibilidade, não comprova pagamento. Manter a
+          // projeção pública anterior para as ofertas realmente disponíveis.
           'status': 'pending',
+          'unavailable': r['acceptedAt'] != null ||
+              r['acceptedBy'] != null ||
+              (r['status'] != null &&
+                  r['status'] != 'pending' &&
+                  r['status'] != 'payment_received'),
           'createdAt': DateTime.fromMillisecondsSinceEpoch((r['createdAt'] as int) * 1000).toIso8601String(),
           'created_at': r['createdAt'],
           'userPubkey': '',
@@ -1173,7 +1915,37 @@ class NostrOrderService {
     final statusUpdates = await _fetchAllOrderStatusUpdates();
     final orders = _buildProviderOrdersFromRaw(rawOrders, providerPubkey, statusUpdates);
     broLog('⏱️ R5b: provider orders via relay fallback em ${sw.elapsedMilliseconds}ms (${orders.length} ordens)');
+    // v933 [CRITICO]: o fallback TAMBEM precisa publicar o resultado.
+    //
+    // Antes, so o caminho do snapshot (API) chamava onBackgroundReconcile.
+    // Quando a API vinha vazia, o fallback bloqueante buscava as ordens do
+    // relay (medido: 8 ordens em 42s) e as devolvia — mas
+    // lastRelayReconcileResult ficava null, entao _applyR5cReconcileMerge
+    // nunca aplicava nada e o historico do provedor continuava em 3.
+    // v934: NAO sobrescrever um resultado bom com lista vazia.
+    //
+    // O fallback pode voltar vazio por relay lento/timeout. Se ja tinhamos
+    // ordens do relay em lastRelayReconcileResult, manter ? senao o merge
+    // aditivo perderia o que ja tinha sido aplicado (regressao do historico
+    // do provedor, exatamente o bug que este pacote corrige).
+    if (orders.isNotEmpty || _lastRelayReconcileResult == null) {
+      _lastRelayReconcileResult = orders;
+      onBackgroundReconcile?.call();
+    } else {
+      broLog('\u23F1\uFE0F R5b: fallback vazio ? mantendo '
+          '${_lastRelayReconcileResult!.length} ordens do reconcile anterior');
+    }
     return orders;
+  }
+
+  /// v996: hora do aceite vinda do snapshot da watchtower (unix em segundos)
+  /// ou do relay (ISO).
+  static DateTime? horaDoAceite(Object? valor) {
+    if (valor is num && valor > 0) {
+      return DateTime.fromMillisecondsSinceEpoch((valor * 1000).round());
+    }
+    if (valor is String) return DateTime.tryParse(valor);
+    return null;
   }
 
   /// R5b: monta List<Order> a partir de raw maps (snapshot e/ou relay).
@@ -1201,7 +1973,14 @@ class NostrOrderService {
             platformFee: (raw['platformFee'] as num?)?.toDouble() ?? 0,
             total: (raw['total'] as num?)?.toDouble() ?? 0,
             status: raw['status']?.toString() ?? 'pending',
-            providerId: raw['providerId']?.toString() ?? providerPubkey,
+            // FIX 14/dez (DIV-1): snapshot não carimba providerId. Só o caminho
+            // de relay (que tem bro_accept real) pode preencher.
+            providerId: raw['fromSnapshot'] == true
+                ? null
+                : (raw['providerId']?.toString() ?? providerPubkey),
+            // v996: sem a hora do aceite o botão "abrir disputa" (20 min sem
+
+            acceptedAt: horaDoAceite(raw['acceptedAt']),
             // CORREÇÃO v1.0.129: Usar timestamp Nostr como fallback em vez de DateTime.now()
             // DateTime.now() fazia TODAS as ordens sem createdAt ficarem com a mesma data (do sync)
             createdAt: DateTime.tryParse(raw['createdAt']?.toString() ?? '') ??
@@ -1242,18 +2021,75 @@ class NostrOrderService {
         }
 
         // CORREÇÃO CRÍTICA: Garantir que providerId seja setado para ordens do provedor
-        if (order.providerId == null || order.providerId!.isEmpty) {
+        // FIX 14/dez (DIV-1): NÃO carimbar quando a origem é o snapshot da API.
+        // O snapshot não prova aceite — só que a ordem apareceu na consulta.
+
+        if (raw['fromSnapshot'] != true &&
+            (order.providerId == null || order.providerId!.isEmpty)) {
           order = order.copyWith(providerId: providerPubkey);
+        }
+
+        // v1001: comprador que o MEU aceite assinado nomeia (âncora do
+        // reenvio do comprovante, ver `comprovanteParaReenviar`).
+        final ancora = raw['compradorNoMeuAceite'];
+        if (ancora is String && ancora.isNotEmpty) {
+          order = order.copyWith(
+              metadata: {...?order.metadata, 'compradorNoMeuAceite': ancora});
         }
 
         // CORREÇÃO CRÍTICA: Aplicar status atualizado dos eventos de UPDATE
         // Isso garante que ordens completed/awaiting_confirmation apareçam com status correto
+        final antes = order;
         order = _applyStatusUpdate(order, statusUpdates, userPrivateKey: _decryptionKey);
+        order = ajustarOrdemRecuperada(
+            antes, order, statusUpdates[order.id], providerPubkey);
 
         orders.add(order);
       }
     }
     return orders;
+  }
+
+  /// v1001: acerto da ordem do provedor montada do relay, depois do
+  /// `_applyStatusUpdate`.
+  ///
+  /// Hora do aceite: `_applyStatusUpdate` cria um Order novo sem
+  /// `acceptedAt`, então a hora do v996 se perdia sempre que havia update de
+  /// status. Sem ela o ghost-check v520 apaga a ordem de novo. Só volta se a
+  /// ordem continua minha (o autor do comprovante pode ter trocado o
+  /// provedor, v718).
+  ///
+  /// Prazo de 36 h: o fallback v504 põe `receipt_submitted_at` com a hora de
+  /// QUALQUER update. Sem comprovante nos relays, a ordem recuperada nascia
+  /// com o prazo vencido e era auto-liquidada, e o comprador paga ordem
+
+  /// e o único update era o AUTO-REPAIR do comprador (29/11).
+  @visibleForTesting
+  static Order ajustarOrdemRecuperada(Order antes, Order depois,
+      Map<String, dynamic>? update, String provedor) {
+    var o = depois;
+    if (o.acceptedAt == null &&
+        antes.acceptedAt != null &&
+        o.providerId == provedor) {
+      o = o.copyWith(acceptedAt: antes.acceptedAt);
+    }
+    bool preenchido(Object? v) => v is String && v.isNotEmpty;
+    final temComprovante = update != null &&
+        (preenchido(update['proofImage']) ||
+            preenchido(update['proofImage_nip44']));
+    final m = o.metadata;
+    if (!temComprovante && m != null) {
+      final semPrazo = Map<String, dynamic>.from(m);
+      var mudou = false;
+      for (final k in const ['receipt_submitted_at', 'proofReceivedAt']) {
+        if (antes.metadata?.containsKey(k) != true &&
+            semPrazo.remove(k) != null) {
+          mudou = true;
+        }
+      }
+      if (mudou) o = o.copyWith(metadata: semPrazo);
+    }
+    return o;
   }
 
   /// R5b: reconcile em background — relay fan-out + status updates, merge
@@ -1289,10 +2125,211 @@ class NostrOrderService {
 
   /// Publica evento em um relay específico
   /// Tenta WebSocket primeiro, com timeout maior para iOS
+    /// v960: limite de publicacoes SIMULTANEAS por relay.
+  ///
+  /// O auditor alertou: com 9 rotinas em paralelo, varias publicam nos 5
+  /// relays ao mesmo tempo. O Damus ja baniu o app uma vez por excesso.
+  ///
+  /// Cada relay tem no maximo 3 publicacoes em voo. As demais esperam.
+  static final Map<String, int> _publishInFlight = {};
+  static const int _maxPublishPerRelay = 3;
+
+  /// v960: expoe o contador para teste.
+  @visibleForTesting
+  static int debugPublishInFlightForV960(String relay) =>
+      _publishInFlight[relay] ?? 0;
+
+  @visibleForTesting
+  static void debugResetPublishInFlightForV960() => _publishInFlight.clear();
+
+  /// v960: expoe `_publishToRelay` para teste.
+  @visibleForTesting
+  Future<bool> debugPublishToRelayForV960(String relay, Event event) =>
+      _publishToRelay(relay, event);
+
+  /// v961: relays que nao conectam ficam de fora por um tempo.
+  ///
+  /// ## O problema medido no aparelho (02/12)
+  ///
+  /// `wss://nos.lol` estava MORTO (handshake TCP timeout, 3/3 tentativas).
+  /// Cada publicacao nele pagava 4s de `channel.ready` + 500ms + 15s de
+  /// timeout = ~20s. O sync publica em 5 relays e espera TODOS, entao o
+
+
+  ///
+  /// ## O sinal e CONEXAO, nao EOSE
+  ///
+  /// A primeira versao usava "a busca nao trouxe EOSE" como falha. Isso
+  /// derrubou relays BONS no aparelho: apexcord e bro-relay2 foram marcados
+  /// como mortos na mesma rodada em que entregaram 12 updates. EOSE e so o
+  /// fim da paginacao — um relay pode responder tudo e nunca mandar EOSE.
+  ///
+  /// Agora so conta falha quando o handshake WebSocket NAO completou. Isso
+  /// e binario e nao depende do comportamento de paginacao do relay.
+  ///
+  /// ## Por que cooldown e nao remocao
+  ///
+  /// O v797 removeu damus/nos.lol da lista e o v799 teve que trazer de volta:
+
+  /// Remover de vez zerou o quorum do fail-closed v791 e bloqueou aceites.
+  ///
+  /// Aqui o relay volta sozinho depois de [_relayDeadCooldown]. Nada e
+  /// removido da lista.
+  static final Map<String, DateTime> _relayDeadUntil = {};
+
+  /// v961: quantas falhas de CONEXAO seguidas antes de tirar o relay.
+  static const int _relayDeadAfterFailures = 2;
+
+  /// v961: quanto tempo o relay fica de fora antes de ser tentado de novo.
+  static const Duration _relayDeadCooldown = Duration(minutes: 5);
+
+  static final Map<String, int> _relayConsecutiveFailures = {};
+
+  /// v964: `true` quando o relay esta no cooldown e deve ser pulado.
+  ///
+  /// ## P1 do auditor: NUNCA tirar todos
+  ///
+  /// Se TODOS os relays de [_relays] estao de fora, o problema e a rede do
+  /// celular, nao os relays. O auditor provou: marcando os dois relays
+  /// locais como mortos com os dois no ar, `publishOrder` devolvia null e
+  /// nada era publicado por 5 min ? aceite, comprovante, confirmacao,
+  /// disputa. E a mesma licao do v797/v799 ("zerou o quorum").
+  ///
+  /// Agora, quando todos estao de fora, o cooldown e ignorado e todos sao
+  /// tentados. Melhor pagar o timeout do que ficar mudo.
+  static bool _isRelayDead(String relayUrl) {
+    final until = _relayDeadUntil[relayUrl];
+    if (until == null) return false;
+    if (DateTime.now().isAfter(until)) {
+      // Cooldown venceu: tentar de novo (auto-cura).
+      _relayDeadUntil.remove(relayUrl);
+      _relayConsecutiveFailures.remove(relayUrl);
+      return false;
+    }
+    // v964: se TODOS estao de fora, ignorar o cooldown.
+    if (_allRelaysDead()) {
+      _relayDeadUntil.clear();
+      _relayConsecutiveFailures.clear();
+      broLog('[v964] todos os relays estavam de fora ? cooldown ignorado '
+          '(o problema e a rede, nao os relays)');
+      return false;
+    }
+    return true;
+  }
+
+  /// v964: `true` quando TODOS os relays conhecidos estao no cooldown.
+  ///
+  /// Usa a lista efetiva (override de teste ou a lista real). Se a lista
+  /// estiver vazia, nao ha o que tirar de circulacao.
+  static bool _allRelaysDead() {
+    final lista = relaysOverride ?? _relaysPadrao;
+    if (lista.isEmpty) return false;
+    final agora = DateTime.now();
+    for (final r in lista) {
+      final until = _relayDeadUntil[r];
+      if (until == null || agora.isAfter(until)) return false;
+    }
+    return true;
+  }
+
+  /// v964: limpa a saude dos relays. Chamado ao voltar do background ?
+  /// o celular pode ter trocado de rede (Wi-Fi -> 4G) e o veredito antigo
+  /// nao vale mais.
+  static void resetRelayHealth() {
+    if (_relayDeadUntil.isEmpty && _relayConsecutiveFailures.isEmpty) return;
+    _relayDeadUntil.clear();
+    _relayConsecutiveFailures.clear();
+    broLog('[v964] saude dos relays zerada (voltou do background)');
+  }
+
+  /// v961: registra o resultado de CONEXAO com o relay.
+  ///
+  /// `conectou == false` so quando o handshake WebSocket falhou. Relay que
+  /// conectou e respondeu OK=false (rate-limit, evento rejeitado) NAO conta
+  /// como morto — ele esta vivo, so recusou aquele evento.
+  static void _recordRelayConnection(String relayUrl, bool conectou) {
+    if (conectou) {
+      _relayConsecutiveFailures.remove(relayUrl);
+      _relayDeadUntil.remove(relayUrl);
+      return;
+    }
+    final n = (_relayConsecutiveFailures[relayUrl] ?? 0) + 1;
+    _relayConsecutiveFailures[relayUrl] = n;
+    if (n >= _relayDeadAfterFailures) {
+      _relayDeadUntil[relayUrl] = DateTime.now().add(_relayDeadCooldown);
+      broLog('[v961] relay $relayUrl sem conexao — fora por '
+          '${_relayDeadCooldown.inMinutes}min ($n falhas seguidas)');
+    }
+  }
+
+  @visibleForTesting
+  static bool debugIsRelayDeadForV961(String relay) => _isRelayDead(relay);
+
+  @visibleForTesting
+  static void debugRecordRelayConnectionForV961(String relay, bool conectou) =>
+      _recordRelayConnection(relay, conectou);
+
+  /// v965: expoe a lista efetiva para o teste de sincronia.
+  @visibleForTesting
+  static List<String> debugRelayListForV965() =>
+      List.unmodifiable(relaysOverride ?? _relaysPadrao);
+
+  /// v1001: os fallbacks são relays públicos reais e o `relaysOverride` não
+  /// os troca. Teste cujo resultado depende de quem responde tira estes do
+  /// ar (cooldown v961).
+  @visibleForTesting
+  static List<String> debugFallbackRelaysForV1001() =>
+      List.unmodifiable(_fallbackRelays);
+
+  @visibleForTesting
+  static void debugResetRelayHealthForV961() {
+    _relayDeadUntil.clear();
+    _relayConsecutiveFailures.clear();
+  }
+
   Future<bool> _publishToRelay(String relayUrl, Event event) async {
+    // v961: relay sem conexao nao paga timeout.
+    if (_isRelayDead(relayUrl)) {
+      return false;
+    }
+    // v960: esperar vaga se o relay ja tem 3 publicacoes em voo.
+    while ((_publishInFlight[relayUrl] ?? 0) >= _maxPublishPerRelay) {
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    // v966 [P3 do auditor]: re-checar DEPOIS da fila.
+    //
+    // Medido: 9 publicacoes simultaneas num relay com conexao travada levavam
+    // 40,9s. As 3 primeiras pagavam o prazo e marcavam o relay como morto,
+    // mas as 6 que estavam na fila acordavam e pagavam o prazo DE NOVO ?
+    // o relay ja estava fora, elas nao tinham o que tentar.
+    //
+
+    if (_isRelayDead(relayUrl)) {
+      return false;
+    }
+    _publishInFlight[relayUrl] = (_publishInFlight[relayUrl] ?? 0) + 1;
+    try {
+      return await _publishToRelayInner(relayUrl, event);
+    } finally {
+      final n = (_publishInFlight[relayUrl] ?? 1) - 1;
+      if (n <= 0) {
+        _publishInFlight.remove(relayUrl);
+      } else {
+        _publishInFlight[relayUrl] = n;
+      }
+    }
+  }
+
+  Future<bool> _publishToRelayInner(String relayUrl, Event event) async {
     final completer = Completer<bool>();
     WebSocketChannel? channel;
     Timer? timeout;
+    // v961: declarado fora do try para o `finally` saber se o handshake falhou.
+    var readyFalhou = false;
+    // v964: relay que mandou QUALQUER mensagem esta vivo, mesmo que o
+    // handshake tenha estourado o prazo de 4s. OK true, OK false e NOTICE
+    // provam que a conexao funciona.
+    var recebeuMensagem = false;
 
     try {
       
@@ -1311,12 +2348,37 @@ class NostrOrderService {
         );
       } catch (e) {
         // Se channel.ready falhar, dar um pequeno delay e tentar assim mesmo
+        readyFalhou = true;
         await Future.delayed(const Duration(milliseconds: 500));
       }
+
+      // v964: o registro da saude acontece DEPOIS da tentativa (no
+      // finally). Antes era aqui, com `!readyFalhou` ? e o auditor provou
+      // (P2) que isso marca relay BOM como morto: a conexao tem prazo de
+      // 4s, e um relay que conecta em 4,6s e entrega o OK nas duas
+      // publicacoes era marcado morto por 5 min. Com 4G fraco todos ficam
+      // lentos, todos saem, e cai no P1.
       
       
-      // Timeout de 15 segundos para resposta (aumentado de 8 para melhor confiabilidade)
-      timeout = Timer(const Duration(seconds: 15), () {
+      // Timeout para resposta.
+      //
+      // v961: quando o handshake NAO completou, o relay esta morto (caso
+      // medido: nos.lol, handshake TCP timeout 3/3). Antes o codigo seguia
+      // assim mesmo e esperava os 15s inteiros por um OK que nunca viria:
+      // 4s de ready + 500ms + 15s = ~20s POR PUBLICACAO. Com 5 relays e o
+      // sync publicando varias vezes, o "Sincronizando" ia a 52s.
+      //
+      // Mantemos a tentativa (o fallback existe por causa do iOS, onde
+      // `ready` pode falhar com a conexao boa), mas com prazo curto.
+      // v964: quando o handshake estoura o prazo de 4s, o relay pode
+      // estar apenas LENTO (4G fraco), nao morto. O auditor provou (P2)
+      // que um relay que conecta em 4,6s e entrega o OK era marcado morto.
+      // Damos 8s para a resposta: cobre o relay lento e ainda e bem menos
+      // que os 15s de antes.
+      final respostaTimeout = readyFalhou
+          ? const Duration(seconds: 8)
+          : const Duration(seconds: 15);
+      timeout = Timer(respostaTimeout, () {
         if (!completer.isCompleted) {
           completer.complete(false);
           channel?.sink.close();
@@ -1326,6 +2388,7 @@ class NostrOrderService {
       // Escutar resposta
       channel.stream.listen(
         (message) {
+          recebeuMensagem = true; // v964: qualquer mensagem prova que o relay esta vivo
           try {
             final response = jsonDecode(message);
             if (response[0] == 'OK' && response[1] == event.id) {
@@ -1366,6 +2429,9 @@ class NostrOrderService {
       return false;
     } finally {
       timeout?.cancel();
+      // v964: registrar a saude DEPOIS da tentativa. Relay que respondeu
+      // qualquer coisa esta vivo, mesmo com o handshake estourando o prazo.
+      _recordRelayConnection(relayUrl, !readyFalhou || recebeuMensagem);
       try {
         // v667: sink.close() SEM timeout travava PRA SEMPRE quando o relay
         // estava morto (ex.: nos.lol com TCP timeout) — o handshake de
@@ -1373,8 +2439,11 @@ class NostrOrderService {
         // resolvia e a UI ficava no spinner de "enviando" infinito mesmo
         // com a mensagem já publicada nos relays bons (caso real: msg de
         // mediação da disputa 2706f28d "travada" em 18/10).
+        //
+        // v961: quando o handshake nunca completou, nao ha o que fechar —
+        // esperar 3s aqui era so somar ao tempo do relay morto.
         await channel?.sink.close().timeout(
-          const Duration(seconds: 3),
+          Duration(seconds: readyFalhou ? 1 : 3),
           onTimeout: () {},
         );
       } catch (_) {}
@@ -1402,6 +2471,9 @@ class NostrOrderService {
   /// Busca eventos de um relay com suporte a 'since' timestamp
   /// CRÍTICO para sincronização entre dispositivos - o 'since' permite
   /// que relays retornem apenas eventos recentes, melhorando consistência
+    /// v959: atalho para as 30+ chamadas que so querem os eventos.
+  ///
+  /// Delega para `_fetchFromRelayWithSinceEose` e descarta o sinal de EOSE.
   Future<List<Map<String, dynamic>>> _fetchFromRelayWithSince(
     String relayUrl, {
     required List<int> kinds,
@@ -1411,17 +2483,66 @@ class NostrOrderService {
     int limit = 50,
     int? untilOverride,
   }) async {
+    final r = await _fetchFromRelayWithSinceEose(
+      relayUrl,
+      kinds: kinds,
+      authors: authors,
+      tags: tags,
+      since: since,
+      limit: limit,
+      untilOverride: untilOverride,
+    );
+    return r.events;
+  }
+
+  /// v1002: relay -> último aviso de busca recusada (um por minuto).
+  static final Map<String, DateTime> _ultimoAvisoDeRecusa = {};
+
+  static void _avisarBuscaRecusada(String relayUrl, String motivo) {
+    final agora = DateTime.now();
+    final ultimo = _ultimoAvisoDeRecusa[relayUrl];
+    if (ultimo != null && agora.difference(ultimo) < const Duration(minutes: 1)) {
+      return;
+    }
+    _ultimoAvisoDeRecusa[relayUrl] = agora;
+    final curto = motivo.length > 80 ? motivo.substring(0, 80) : motivo;
+    broLog('[v1002] $relayUrl recusou a busca (CLOSED): $curto');
+  }
+/// v959: variante que devolve `(events, eose)` SEM estado no servico.
+///
+/// O auditor provou que um campo do servico nao serve: as buscas nos 7
+/// relays rodam em paralelo e compartilham o mesmo campo. O relay que
+/// responde marca "ok" e o relay mudo le esse "ok" quando estoura.
+///
+/// O sinal tem que voltar no RETORNO da propria chamada.
+Future<({List<Map<String, dynamic>> events, bool eose})>
+    _fetchFromRelayWithSinceEose(
+  String relayUrl, {
+  required List<int> kinds,
+  List<String>? authors,
+  Map<String, List<String>>? tags,
+  int? since,
+  int limit = 50,
+  int? untilOverride,
+}) async {
     final events = <Map<String, dynamic>>[];
     final subscriptionId = const Uuid().v4().substring(0, 8);
+    var eose = false;
+
+    // v902: contadores de diagnóstico. O relay responde mas o app recebe 0
+    // eventos — sem saber se a mensagem chegou e foi descartada, ou se nunca
+    // chegou, qualquer correção é chute.
 
     // CORREÇÃO v1.0.128: Usar runZonedGuarded para capturar TODOS os erros assíncronos
     // de WebSocket (DNS failures, HTTP 502, connection refused, etc.)
     // Sem isso, erros de conexão lazy propagam como "Unhandled Exception" no console
-    final zoneCompleter = Completer<List<Map<String, dynamic>>>();
+    final zoneCompleter =
+        Completer<({List<Map<String, dynamic>> events, bool eose})>();
 
     runZonedGuarded(() async {
       WebSocketChannel? channel;
       Timer? timeout;
+      Timer? idleTimer;
       final completer = Completer<List<Map<String, dynamic>>>();
 
       try {
@@ -1429,13 +2550,39 @@ class NostrOrderService {
         channel = WebSocketChannel.connect(Uri.parse(relayUrl));
         final ch = channel!; // Capturar referência não-nula
 
-        // Timeout de 8 segundos
-        timeout = Timer(const Duration(seconds: 8), () {
+        // Timeout de 8s (v900: 24s com Tor — o circuito SOCKS5 é mais lento
+        // que a conexão direta; medido no aparelho, ver relayReadTimeout).
+        timeout = Timer(relayReadTimeout(direct: const Duration(seconds: 8)), () {
           if (!completer.isCompleted) {
             completer.complete(events);
             try { ch.sink.close(); } catch (_) {}
           }
         });
+
+        // v904 [CRÍTICO]: EOSE nem sempre chega.
+        //
+        // Medido no aparelho: apexcord/bro-relay2/primal entregam os eventos
+        // (50/25/66) e NUNCA mandam EOSE. Sem EOSE, este método esperava o
+        // timer de 8s — e o `.timeout(5s)` do chamador cortava antes,
+        // devolvendo lista vazia. Resultado: histórico do provedor em 0.
+        //
+        // Correção: completar por OCIOSIDADE. Se já recebemos eventos e o
+        // relay fica quieto por `idle`, temos o que precisamos. É o que
+        // clientes Nostr reais fazem quando o relay não manda EOSE.
+        void armIdle() {
+          idleTimer?.cancel();
+          // v935: 1,2s fixo cortava comprovante/status em rede lenta (e com
+          // Tor). Base 3s; com Tor, 6s. Ainda encerra bem antes do timer de
+          // 8s/24s, mas da folga para o relay terminar de mandar os eventos.
+          idleTimer = Timer(
+              TorService.instance.usarTemposDoTor
+                  ? const Duration(seconds: 6)
+                  : const Duration(seconds: 3), () {
+            if (!completer.isCompleted) {
+              completer.complete(events);
+            }
+          });
+        }
 
         // Escutar eventos
         ch.stream.listen(
@@ -1445,27 +2592,42 @@ class NostrOrderService {
               if (response[0] == 'EVENT' && response[1] == subscriptionId) {
                 final eventData = response[2] as Map<String, dynamic>;
 
-                // SEGURANÇA: Verificar assinatura do evento
-                try {
-                  Event.fromJson(eventData, verify: true);
-                } catch (e) {
-                  broLog('⚠️ REJEITADO evento com assinatura inválida: ${eventData['id']?.toString().substring(0, 8) ?? '?'} - $e');
-                  return;
-                }
-
-                // Parsear conteúdo JSON se possível
-                try {
-                  final content = jsonDecode(eventData['content']);
-                  eventData['parsedContent'] = content;
-                } catch (_) {}
-
+                // v983 [P1]: NAO verificar aqui.
+                //
+                // Medido no aparelho: com a verificacao dentro do listener,
+                // 437 eventos x ~10 ms de Schnorr bloqueavam o event loop por
+                // ~4 s. O EOSE chegava mas ficava na fila, o timer de
+                // ociosidade (3 s) disparava antes e o `since` nunca avancava
+                // - o ciclo seguinte baixava tudo de novo.
+                //
+                // Agora o listener so acumula. A verificacao roda em lote
+                // DEPOIS que o stream termina (ver abaixo).
                 events.add(eventData);
+                armIdle();
               } else if (response[0] == 'EOSE') {
+                idleTimer?.cancel();
+                // v959: variavel LOCAL desta chamada. Sem estado no servico.
+                eose = true;
                 if (!completer.isCompleted) {
                   completer.complete(events);
                 }
+              } else if (response[0] == 'CLOSED' &&
+                  response[1] == subscriptionId) {
+                // v1002: o relay encerrou esta busca e não manda mais nada.
+                // Medido em 09/12: o damus limita a leitura por IP
+                // ("rate-limited: read bandwidth budget exhausted") e cada
+                // busca recusada esperava o timer de 8 s à toa. `eose`
+                // continua false: quem depende dele trata como sem resposta.
+                idleTimer?.cancel();
+                _avisarBuscaRecusada(
+                    relayUrl, response.length > 2 ? '${response[2]}' : '');
+                if (!completer.isCompleted) {
+                  completer.complete(events);
+                }
+              } else if (response[0] == 'EVENT') {
               }
-            } catch (_) {}
+            } catch (_) {
+            }
           },
           onError: (e) {
             if (!completer.isCompleted) completer.complete(events);
@@ -1498,24 +2660,102 @@ class NostrOrderService {
 
         // Aguardar resultado
         final result = await completer.future;
-        if (!zoneCompleter.isCompleted) zoneCompleter.complete(result);
+
+        // v983 [P1]: verificar em LOTE, fora do listener.
+        //
+        // O listener ja terminou (EOSE ou ociosidade), entao o event loop
+        // esta livre. Aqui pagamos o Schnorr uma vez por par id+sig e
+        // devolvemos so os eventos autenticos.
+        final verificados = _verificarEventos(result);
+
+        if (!zoneCompleter.isCompleted) {
+        zoneCompleter.complete((events: verificados, eose: eose));
+      }
       } catch (e) {
-        if (!zoneCompleter.isCompleted) zoneCompleter.complete(events);
+        // v983 [SEGURANCA]: NUNCA devolver eventos crus. O auditor provou
+        // que este catch, o handler da zona e o timeout de 10 s devolviam
+        // `events` sem passar pela verificacao - um relay malicioso que
+        // derrubasse a conexao no meio injetava status forjado.
+        if (!zoneCompleter.isCompleted) {
+        zoneCompleter.complete((events: _verificarEventos(events), eose: eose));
+      }
       } finally {
         timeout?.cancel();
+        idleTimer?.cancel();
         try { channel?.sink.add(jsonEncode(['CLOSE', subscriptionId])); } catch (_) {}
         try { channel?.sink.close(); } catch (_) {}
       }
     }, (error, stack) {
       // Capturar erros de zona (WebSocket DNS, 502, etc.) silenciosamente
-      if (!zoneCompleter.isCompleted) zoneCompleter.complete(events);
+      // v983 [SEGURANCA]: verificar antes de devolver (nunca eventos crus).
+      if (!zoneCompleter.isCompleted) {
+        zoneCompleter.complete((events: _verificarEventos(events), eose: eose));
+      }
     });
 
-    // Timeout de segurança
+    // Timeout de segurança (v900: ciente do Tor)
     return zoneCompleter.future.timeout(
-      const Duration(seconds: 10),
-      onTimeout: () => events,
+      relayReadTimeout(direct: const Duration(seconds: 10)),
+      onTimeout: () => (events: _verificarEventos(events), eose: false),
     );
+  }
+
+  /// v983: expoe `_verificarEventos` para teste (os 3 caminhos de erro
+  /// usam esta funcao; testar a funcao cobre os tres).
+  @visibleForTesting
+  List<Map<String, dynamic>> debugVerificarEventosForV983(
+          List<Map<String, dynamic>> eventos) =>
+      _verificarEventos(eventos);
+
+  /// v983 [CPU]: cache de descriptografia de comprovante por
+  /// `ordemId|texto-cifrado`. Valor vazio = tentou e falhou (nao repete).
+  ///
+  /// O auditor mediu 171 descriptografias/h contra 1/h no v982, e 86
+  /// falhas/h. Cada NIP-44 custa ~90 ms no isolate da UI.
+  final Map<String, String> _proofDecryptCache = {};
+
+  /// v983 [PERF]: rotulo curto de um filtro, para o diagnostico.
+  static String _rotuloFiltroV983(Map<String, dynamic> f) {
+    final kinds = (f['kinds'] as List?)?.join('/') ?? '?';
+    if (f.containsKey('#p')) return 'p:$kinds';
+    if (f.containsKey('authors')) return 'auth:$kinds';
+    if (f.containsKey('#r')) return 'r:$kinds';
+    if (f.containsKey('#d')) return 'd:$kinds';
+    return 'k:$kinds';
+  }
+
+  /// v983 [PERF]: liga o log de diagnostico do fetch de updates.
+  /// Desligado por padrao (o log percorre todos os eventos).
+  static bool debugPerfLogForV983 = false;
+
+  /// v983 [SEGURANCA]: filtra eventos pela assinatura, em LOTE.
+  ///
+  /// Usado em TODOS os caminhos de `_fetchFromRelayWithSinceEose` — sucesso,
+  /// `catch`, handler da zona e timeout. O auditor provou que os três
+  /// caminhos de erro devolviam `events` crus: um relay malicioso que
+  /// derrubasse a conexão no meio injetava status forjado sem passar pela
+  /// verificação.
+  ///
+  /// Roda fora do listener do WebSocket (o event loop está livre), então o
+  /// Schnorr não bloqueia o processamento do EOSE.
+  List<Map<String, dynamic>> _verificarEventos(
+    List<Map<String, dynamic>> eventos,
+  ) {
+    if (eventos.isEmpty) return const [];
+    final verificados = <Map<String, dynamic>>[];
+    for (final eventData in eventos) {
+      if (!EventSignatureCache.instance.verify(eventData)) {
+        final idStr = eventData['id']?.toString() ?? '?';
+        broLog('⚠️ REJEITADO evento com assinatura invalida: '
+            '${idStr.length >= 8 ? idStr.substring(0, 8) : idStr}');
+        continue;
+      }
+      try {
+        eventData['parsedContent'] = jsonDecode(eventData['content']);
+      } catch (_) {}
+      verificados.add(eventData);
+    }
+    return verificados;
   }
 
   /// v888: divide uma lista de ids em chunks de tamanho fixo.
@@ -1572,11 +2812,23 @@ class NostrOrderService {
   ) =>
       _fetchMultipleFromRelay(relayUrl, filters);
 
+    /// v959: atalho para as chamadas que so querem as listas.
   Future<List<List<Map<String, dynamic>>>> _fetchMultipleFromRelay(
     String relayUrl,
     List<Map<String, dynamic>> filters,
   ) async {
-    if (filters.isEmpty) return const [];
+    final r = await _fetchMultipleFromRelayEose(relayUrl, filters);
+    return r.lists;
+  }
+/// v959: variante que devolve `(listas, eoseEmTodos)` SEM estado no servico.
+Future<({List<List<Map<String, dynamic>>> lists, bool eoseAll})>
+    _fetchMultipleFromRelayEose(
+  String relayUrl,
+  List<Map<String, dynamic>> filters,
+) async {
+    if (filters.isEmpty) {
+      return (lists: const <List<Map<String, dynamic>>>[], eoseAll: false);
+    }
     final results =
         List.generate(filters.length, (_) => <Map<String, dynamic>>[]);
     final subIds = List.generate(
@@ -1587,21 +2839,94 @@ class NostrOrderService {
       for (var i = 0; i < subIds.length; i++) subIds[i]: i,
     };
     final eoseSeen = <int>{};
+    var eoseAll = false;
 
-    final zoneCompleter = Completer<List<List<Map<String, dynamic>>>>();
+    final zoneCompleter = Completer<
+        ({List<List<Map<String, dynamic>>> lists, bool eoseAll})>();
+
+    // v983 [B1 - SEGURANCA]: TODOS os caminhos de saida passam por aqui.
+    //
+    // O v983 [F2c] tirou a verificacao do listener (ela bloqueava o event
+    // loop e o EOSE ficava na fila). A verificacao passou a ser feita "em
+    // lote no fim" - mas so nos caminhos de SUCESSO e de `catch`. O handler
+    // de erro da zona e o timeout externo continuavam devolvendo `results`
+    // CRU. Antes do F2c isso era seguro (o listener so acumulava evento ja
+    // verificado); depois, nao.
+    //
+    // Agora existe UMA funcao e os 4 caminhos a usam. `_verificarEventos` e
+    // idempotente e barata na segunda passada (EventSignatureCache), entao
+    // chamar de novo num caminho que ja tinha verificado nao custa Schnorr.
+    List<List<Map<String, dynamic>>> verificadas() {
+      final out = <List<Map<String, dynamic>>>[];
+      for (final lista in results) {
+        out.add(_verificarEventos(lista));
+      }
+      return out;
+    }
+
+    // v983 [B1]: gancho de teste - forca um caminho de saida.
+    final forcar = debugForcarCaminhoSaidaForV983;
+    if (forcar == 'zona' || forcar == 'timeout') {
+      // Simula o handler de erro da zona / o timeout externo: `results` ja
+      // tem o evento cru. O caminho real usa `verificadas()`.
+      results.first.add(_forjadoParaTesteV983());
+      return (lists: verificadas(), eoseAll: false);
+    }
 
     runZonedGuarded(() async {
       WebSocketChannel? channel;
       Timer? timeout;
+      Timer? idleTimer;
       final completer = Completer<void>();
 
       try {
         channel = WebSocketChannel.connect(Uri.parse(relayUrl));
         final ch = channel!;
 
-        timeout = Timer(const Duration(seconds: 8), () {
+        timeout = Timer(
+            debugTimeoutInternoForV983 ??
+                relayReadTimeout(direct: const Duration(seconds: 8)), () {
           if (!completer.isCompleted) completer.complete();
         });
+
+        // v904: mesmo defeito do caminho único — EOSE pode nunca chegar.
+        // Completar por ociosidade quando já temos eventos e o relay cala.
+        // v983 [F3]: armar a ociosidade TAMBEM no inicio.
+        //
+        // Medido no aparelho (build 984): relay.nostr.band e nostr.mom
+        // conectam, aceitam o REQ e NUNCA mandam nada - nem EVENT, nem EOSE.
+        // O timer de ociosidade so era armado quando chegava um EVENT, entao
+        // esses relays pagavam os 10 s inteiros em TODO ciclo. Eram eles a
+        // maior rajada restante da thread da tela (busca+dedupe = 10.839 ms).
+        //
+        // Prazo do PRIMEIRO evento e maior (5 s) que o entre eventos (3 s):
+        // relay lento de verdade ainda tem folga para responder.
+        void armIdleInicial() {
+          idleTimer?.cancel();
+          idleTimer = Timer(
+              TorService.instance.usarTemposDoTor
+                  ? const Duration(seconds: 10)
+                  : const Duration(seconds: 5), () {
+            if (!completer.isCompleted) {
+              completer.complete();
+            }
+          });
+        }
+
+        void armIdle() {
+          idleTimer?.cancel();
+          // v935: 1,2s fixo cortava comprovante/status em rede lenta (e com
+          // Tor). Base 3s; com Tor, 6s. Ainda encerra bem antes do timer de
+          // 8s/24s, mas da folga para o relay terminar de mandar os eventos.
+          idleTimer = Timer(
+              TorService.instance.usarTemposDoTor
+                  ? const Duration(seconds: 6)
+                  : const Duration(seconds: 3), () {
+            if (!completer.isCompleted) {
+              completer.complete();
+            }
+          });
+        }
 
         ch.stream.listen(
           (message) {
@@ -1614,26 +2939,27 @@ class NostrOrderService {
                 if (idx == null) return;
                 final eventData = response[2] as Map<String, dynamic>;
 
-                // SEGURANÇA: mesma verificação de assinatura do caminho único.
-                try {
-                  Event.fromJson(eventData, verify: true);
-                } catch (e) {
-                  broLog('⚠️ REJEITADO evento com assinatura inválida: '
-                      '${eventData['id']?.toString().substring(0, 8) ?? '?'} - $e');
-                  return;
-                }
-
-                try {
-                  eventData['parsedContent'] = jsonDecode(eventData['content']);
-                } catch (_) {}
-
+                // v983 [F2c]: NAO verificar aqui.
+                //
+                // Medido: a verificacao dentro do listener bloqueia o event
+                // loop. O EOSE chega mas fica na fila, o timer de ociosidade
+                // (3 s) dispara antes e o relay "demora" 10 s. Mesmo defeito
+                // que o v983 [P1] corrigiu no caminho unico.
+                //
+                // O listener so acumula. A verificacao roda em LOTE depois
+                // que o stream termina (ver abaixo).
                 results[idx].add(eventData);
+                armIdle();
               } else if (type == 'EOSE' && response.length >= 2) {
                 final idx = subIndex[response[1]?.toString()];
                 if (idx != null) eoseSeen.add(idx);
                 // Só encerra quando TODAS as subscriptions deram EOSE.
-                if (eoseSeen.length >= filters.length &&
+                if (eoseSeen.length >= filters.length) {
+                  eoseAll = true;
+                }
+              if (eoseSeen.length >= filters.length &&
                     !completer.isCompleted) {
+                  idleTimer?.cancel();
                   completer.complete();
                 }
               }
@@ -1651,12 +2977,35 @@ class NostrOrderService {
           ch.sink.add(jsonEncode(['REQ', subIds[i], filters[i]]));
         }
 
+        // v983 [F3]: relay que nao manda NADA nao paga os 10 s.
+        armIdleInicial();
+
+        // v983 [B1]: gancho de teste - lanca erro DENTRO da zona depois que
+        // os eventos ja chegaram, para exercitar o handler `(error, stack)`
+        // de verdade (o gancho antigo devolvia antes do runZonedGuarded).
+        if (debugLancarErroNaZonaForV983) {
+          Future<void>.delayed(const Duration(milliseconds: 50), () {
+            throw StateError('erro forcado na zona (teste B1)');
+          });
+        }
+
         await completer.future;
-        if (!zoneCompleter.isCompleted) zoneCompleter.complete(results);
+
+        // v983 [F2c]: verificar em LOTE, fora do listener.
+        //
+        // O listener ja terminou (EOSE ou ociosidade), entao o event loop
+        // esta livre. Aqui pagamos o Schnorr uma vez por par id+sig.
+        if (!zoneCompleter.isCompleted) {
+          zoneCompleter.complete((lists: verificadas(), eoseAll: eoseAll));
+        }
       } catch (e) {
-        if (!zoneCompleter.isCompleted) zoneCompleter.complete(results);
+        // v983 [SEGURANCA]: nunca devolver eventos crus.
+        if (!zoneCompleter.isCompleted) {
+          zoneCompleter.complete((lists: verificadas(), eoseAll: eoseAll));
+        }
       } finally {
         timeout?.cancel();
+        idleTimer?.cancel();
         for (final id in subIds) {
           try {
             channel?.sink.add(jsonEncode(['CLOSE', id]));
@@ -1667,12 +3016,15 @@ class NostrOrderService {
         } catch (_) {}
       }
     }, (error, stack) {
-      if (!zoneCompleter.isCompleted) zoneCompleter.complete(results);
+      if (!zoneCompleter.isCompleted) {
+        zoneCompleter.complete((lists: verificadas(), eoseAll: eoseAll));
+      }
     });
 
     return zoneCompleter.future.timeout(
-      const Duration(seconds: 10),
-      onTimeout: () => results,
+      debugTimeoutExternoForV983 ??
+          relayReadTimeout(direct: const Duration(seconds: 10)),
+      onTimeout: () => (lists: verificadas(), eoseAll: false),
     );
   }
 
@@ -1773,13 +3125,19 @@ class NostrOrderService {
 
   /// Busca uma ordem específica do Nostr pelo ID
   /// Usa o evento MAIS RECENTE entre todos os relays
+  /// v1002: override de teste para fetchOrderFromNostr. Null em produção.
+  @visibleForTesting
+  static Future<Map<String, dynamic>?> Function(String orderId)?
+      fetchOrderFromNostrOverride;
+
   Future<Map<String, dynamic>?> fetchOrderFromNostr(String orderId) async {
+    final override = fetchOrderFromNostrOverride;
+    if (override != null) return override(orderId);
     
     // Buscar em todos os relays em paralelo
     var results = await Future.wait(
       _relays.take(3).map((relay) => _fetchOrderFromRelay(relay, orderId).catchError((_) => null)),
     );
-    
     // v681: se os 3 primeiros falharem (damus 503, nos.lol morto etc), tentar
     // o resto + fallbacks antes de desistir — caso real: cobrança de mediação
     // não achava uma ordem que existia no primal/apexcord.
@@ -1963,20 +3321,46 @@ class NostrOrderService {
   /// (kind 30080/30081). Usado pelo admin para detectar disputas cujas ordens
   /// já chegaram a um estado terminal (completed/cancelled/liquidated) sem que
   /// houvesse um evento dedicado de resolução de disputa (bro-resolucao).
-  Future<String?> fetchLatestOrderStatus(String orderId) =>
-      _fetchLatestOrderStatus(orderId);
+  ///
+  /// v1004: só vale status publicado por uma das [partes] da ordem. Qualquer
+  /// chave publicava um 30080 `completed` com a tag da ordem e a tela de admin
+  /// dava a disputa por resolvida para sempre (revisão de código, 10/12). Sem
+  /// partes conhecidas não há status: a disputa segue aberta para a admin.
+  Future<String?> fetchLatestOrderStatus(String orderId,
+      {required Set<String> partes}) {
+    final validas = partes.where((p) => p.length == 64).toSet();
+    if (validas.isEmpty) return Future.value(null);
+    return _fetchLatestOrderStatus(orderId, partes: validas);
+  }
 
   /// Busca o status mais recente de uma ordem dos eventos de UPDATE (kind 30080) e COMPLETE (kind 30081)
   /// NOTA: Esta função é lenta e deve ser usada apenas quando necessário, não em batch
-  Future<String?> _fetchLatestOrderStatus(String orderId) async {
+  Future<String?> _fetchLatestOrderStatus(String orderId,
+      {Set<String>? partes}) async {
+    final candidatos =
+        await _fetchOrderStatusCandidates(orderId, partes: partes);
     String? latestStatus;
     int latestTimestamp = 0;
-    
-    // PERFORMANCE: Buscar em todos os relays EM PARALELO
+    for (final c in candidatos) {
+      if (c.createdAt > latestTimestamp) {
+        latestTimestamp = c.createdAt;
+        latestStatus = c.status;
+      }
+    }
+    return latestStatus;
+  }
+
+  /// v1010 (C47b): busca ÚNICA de status da ordem (kind 30080/30081 por
+  /// #orderId e #t, `_relays.take(3)`), com o filtro de partes (v1004) e o
+  /// clamp do `bro_complete` (v876: kind 30081 nunca vira status terminal).
+  /// Devolve todos os candidatos com autor assinante e created_at; quem
+  /// chama decide (o mais recente, papel, empate). Mesmos pedidos de antes.
+  Future<List<({String status, String author, int createdAt})>>
+      _fetchOrderStatusCandidates(String orderId,
+          {Set<String>? partes}) async {
     final relayResults = await Future.wait(
       _relays.take(3).map((relay) async {
         try {
-          // Buscar ambas estratégias em paralelo dentro do relay
           final fetches = await Future.wait([
             _fetchFromRelay(relay, kinds: [kindBroPaymentProof, kindBroComplete], tags: {'#orderId': [orderId]}, limit: 20),
             _fetchFromRelay(relay, kinds: [kindBroPaymentProof, kindBroComplete], tags: {'#t': [orderId]}, limit: 20),
@@ -1987,37 +3371,77 @@ class NostrOrderService {
         }
       }),
     );
-    
-    // Processar todos os resultados
+    final out = <({String status, String author, int createdAt})>[];
+    final vistos = <String>{};
     for (final events in relayResults) {
       for (final event in events) {
         try {
           final content = event['parsedContent'] ?? jsonDecode(event['content']);
-          final eventOrderId = content['orderId'] as String?;
-          
-          if (eventOrderId == orderId) {
-            final eventTimestamp = event['created_at'] as int? ?? 0;
-            // v876 [defesa em profundidade]: o `bro_complete` (kind 30081)
-            // NUNCA dita status terminal. Mesmo clamp do
-            // fetchOrderUpdatesForUser — aqui o impacto é só o display do
-            // admin, mas manter a regra num lugar só evita que um caminho
-            // futuro a esqueça.
-            final eventKind = event['kind'] as int?;
-            final rawStatus = content['status'] as String?;
-            final eventStatus = eventKind == kindBroComplete
-                ? 'awaiting_confirmation'
-                : rawStatus;
+          if (content['orderId'] != orderId) continue;
+          final author = event['pubkey'] as String?;
+          if (author == null || author.isEmpty) continue;
+          // v1004: status de quem não é parte da ordem não conta.
+          if (partes != null && !partes.contains(author)) continue;
+          final eventKind = event['kind'] as int?;
+          final rawStatus = content['status'] as String?;
+          final eventStatus = eventKind == kindBroComplete
+              ? 'awaiting_confirmation'
+              : rawStatus;
+          if (eventStatus == null) continue;
+          final createdAt = event['created_at'] as int? ?? 0;
+          final id = event['id'] as String? ?? '$author|$eventStatus|$createdAt';
+          if (!vistos.add(id)) continue;
+          out.add((status: eventStatus, author: author, createdAt: createdAt));
+        } catch (_) {}
+      }
+    }
+    return out;
+  }
 
-            if (eventStatus != null && eventTimestamp > latestTimestamp) {
-              latestTimestamp = eventTimestamp;
-              latestStatus = eventStatus;
-            }
+  /// v1010 (C47b): status da ordem com o AUTOR assinante de cada evento,
+  /// para o painel aplicar a regra estrita do nível 2 (ROADMAP L86).
+  Future<List<({String status, String author, int createdAt})>>
+      fetchOrderStatusEventsWithAuthor(String orderId,
+          {required Set<String> partes}) async {
+    final validas = partes.where((p) => p.length == 64).toSet();
+    if (validas.isEmpty) return const [];
+    return _fetchOrderStatusCandidates(orderId, partes: validas);
+  }
+
+  /// v1003: override de teste para [fetchInvoicesDaOrdem]. Null em produção.
+  @visibleForTesting
+  static Future<List<({String autor, String invoice})>> Function(
+      String orderId)? invoicesDaOrdemOverride;
+
+  /// v1003: TODAS as invoices publicadas para a ordem (comprovante e
+  /// invoice_refresh, de qualquer autor), com o autor assinante. Serve para
+  /// provar quem recebeu um pagamento: o hash pago é o da invoice de alguém.
+  Future<List<({String autor, String invoice})>> fetchInvoicesDaOrdem(
+      String orderId) async {
+    final override = invoicesDaOrdemOverride;
+    if (override != null) return override(orderId);
+    final porRelay = await Future.wait(_relaysParaBuscaDeProva().map((relay) =>
+        _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {
+          '#d': ['${orderId}_complete', '${orderId}_invoice_refresh'],
+        }, limit: 20)
+            .catchError((_) => <Map<String, dynamic>>[])));
+    final vistos = <String>{};
+    final saida = <({String autor, String invoice})>[];
+    for (final eventos in porRelay) {
+      for (final e in eventos) {
+        try {
+          final content = e['parsedContent'] ?? jsonDecode(e['content']);
+          if (content['orderId'] != orderId) continue;
+          final invoice = content['providerInvoice'];
+          final autor = e['pubkey'];
+          if (invoice is! String || invoice.isEmpty || autor is! String) continue;
+          if (vistos.add('$autor|$invoice')) {
+            saida.add((autor: autor, invoice: invoice));
           }
         } catch (_) {}
       }
     }
-    
-    return latestStatus;
+    return saida;
   }
 
   /// Busca o evento COMPLETE de uma ordem para obter o providerInvoice
@@ -2041,14 +3465,14 @@ class NostrOrderService {
     final results = await Future.wait(
       allRelays.map((relay) async {
         try {
-          // Buscar todas estratégias em paralelo (complete + invoice_refresh)
-          final fetches = await Future.wait([
-            _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#orderId': [orderId]}, limit: 5),
-            _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#d': ['${orderId}_complete']}, limit: 5),
-            _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#d': ['${orderId}_invoice_refresh']}, limit: 5),
-          ]);
-          
-          final allEvents = [...fetches[0], ...fetches[1], ...fetches[2]];
+          // v1002: sem `#orderId`. Tag de várias letras não é indexada: o
+          // primal recusa a busca, e bro-relay2/apexcord a ignoram e mandam
+          // os últimos 30081 de OUTRAS ordens (medido em 09/12: 92 KB por
+          // relay a cada chamada). Os dois 30081 do app têm `d` próprio, e
+          // um filtro só com os dois `d` traz os dois (uma conexão, não três).
+          final allEvents = await _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {
+            '#d': ['${orderId}_complete', '${orderId}_invoice_refresh'],
+          }, limit: 10);
           
           // v133: Preferir invoice_refresh (mais recente) sobre complete
           Map<String, dynamic>? bestResult;
@@ -2108,18 +3532,93 @@ class NostrOrderService {
   /// relays — usado quando o sync local perdeu o evento na hora. A prova
   /// EXISTE mas o usuário via o aviso de "versão antiga" injustamente
   /// (caso 04/11, ordem 2ee6ddd0). Retorna {proofImage_nip44, senderPubkey}.
+  /// v983 [F3]: relays usados na busca de prova.
+  ///
+  /// Relay morto (v961) fica de fora. Nao precisa de fallback para "todos
+  /// mortos": o proprio `_isRelayDead` ja ignora o cooldown quando todos
+  /// estao de fora (v964 - o problema e a rede, nao os relays).
+  @visibleForTesting
+  List<String> _relaysParaBuscaDeProva() {
+    final todos = <String>[..._relays, ..._fallbackRelays];
+    return todos.where((r) => !_isRelayDead(r)).toList();
+  }
+
+  @visibleForTesting
+  List<String> debugRelaysParaBuscaDeProvaForV983() =>
+      _relaysParaBuscaDeProva();
+
+  /// v983 [F3]: expoe a busca multi-relay para teste.
+  @visibleForTesting
+  Future<({List<List<Map<String, dynamic>>> lists, bool eoseAll})>
+      debugFetchMultipleFromRelayEoseForV983(
+    String relayUrl,
+    List<Map<String, dynamic>> filters,
+  ) =>
+          _fetchMultipleFromRelayEose(relayUrl, filters);
+
+  /// v983 [B1]: forca um caminho de saida da busca multi-relay.
+  ///
+  /// `null` = comportamento real. Os valores existem para o teste provar que
+  /// os 4 caminhos (sucesso, catch, zona e timeout) devolvem evento
+  /// VERIFICADO - o bug do F2c era a zona e o timeout devolverem `results`
+  /// cru.
+  @visibleForTesting
+  static String? debugForcarCaminhoSaidaForV983;
+
+  /// v983 [B1]: prazos injetaveis para o teste exercitar os caminhos REAIS
+  /// de timeout e de erro da zona (o gancho `debugForcarCaminhoSaidaForV983`
+  /// devolvia antes do `runZonedGuarded` e nunca executava essas linhas).
+  @visibleForTesting
+  static Duration? debugTimeoutInternoForV983;
+
+  @visibleForTesting
+  static Duration? debugTimeoutExternoForV983;
+
+  /// v983 [B1]: lanca um erro assincrono DENTRO da zona, depois que os
+  /// eventos ja chegaram. Exercita o handler `(error, stack)` de verdade.
+  @visibleForTesting
+  static bool debugLancarErroNaZonaForV983 = false;
+
+  /// v983 [B1]: evento com assinatura invalida, para o teste dos caminhos.
+  Map<String, dynamic> _forjadoParaTesteV983() => {
+        'id': 'a' * 64,
+        'pubkey': 'b' * 64,
+        'created_at': 1,
+        'kind': 30080,
+        'tags': const <List<String>>[],
+        'content': '{}',
+        'sig': 'c' * 128,
+      };
+
+  /// v1008: override de teste para fetchProofFromRelay. Null em produção.
+  @visibleForTesting
+  static Future<Map<String, String>?> Function(String orderId)?
+      fetchProofFromRelayOverride;
+
   Future<Map<String, String>?> fetchProofFromRelay(String orderId) async {
-    final allRelays = <String>[..._relays, ..._fallbackRelays];
+    final override = fetchProofFromRelayOverride;
+    if (override != null) return override(orderId);
+    // v983 [F3]: relay MORTO (v961) nao entra.
+    //
+    // Medido no aparelho (build 984, tela apagada): esta funcao era a maior
+    // rajada da thread da tela - 16.793 ms no primeiro ciclo de manutencao.
+    // A causa nao era o volume (3 ordens), era o `Future.wait` esperando o
+    // relay mais lento: nos.lol / nostr.band / nostr.mom conectavam e nunca
+    // mandavam EOSE, pagando os 12 s de `_fetchFromRelay` em TODO ciclo.
+    //
+    // Mesmo tratamento que o v983 [F2] ja deu em `_fetchAllOrderStatusUpdates`.
+    final allRelays = _relaysParaBuscaDeProva();
+    final distinctSenders = <String>{};
     final results = await Future.wait(
       allRelays.map((relay) async {
         try {
-          final fetches = await Future.wait([
-            _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#orderId': [orderId]}, limit: 10),
-            _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#d': ['${orderId}_complete']}, limit: 10),
-          ]);
+          // v1002: só o `d` (ver fetchOrderCompleteEvent): `#orderId` trazia
+          // 10 comprovantes de OUTRAS ordens de bro-relay2/apexcord (356 KB
+          // por relay a cada chamada; a tela da ordem chama a cada ~30 s).
+          final eventos = await _fetchFromRelay(relay, kinds: [kindBroComplete], tags: {'#d': ['${orderId}_complete']}, limit: 10);
           Map<String, dynamic>? best;
           int bestTs = 0;
-          for (final event in [...fetches[0], ...fetches[1]]) {
+          for (final event in eventos) {
             try {
               if (!_isEventSignatureValid(event)) continue;
               final content = event['parsedContent'] ?? jsonDecode(event['content']);
@@ -2138,6 +3637,7 @@ class NostrOrderService {
                   plainProof.isNotEmpty &&
                   !plainProof.startsWith('[encrypted:');
               if (!hasEnc && !hasPlain) continue;
+              distinctSenders.add(event['pubkey'] as String);
               final ts = event['created_at'] as int? ?? 0;
               if (ts >= bestTs) {
                 bestTs = ts;
@@ -2154,10 +3654,6 @@ class NostrOrderService {
     // v781 (H1): detectar provas CONFLITANTES - 2+ participantes distintos
         // da corrida provaram pagamento pra mesma ordem. Devolve a mais nova
         // (compatibilidade) + flag 'conflict' pro caller decidir pausar.
-        final distinctSenders = <String>{
-          for (final ev in results)
-            if (ev != null) ev['pubkey'] as String,
-        };
         for (final ev in results) {
           if (ev == null) continue;
           final content = ev['parsedContent'] ?? jsonDecode(ev['content']);
@@ -2335,7 +3831,6 @@ class NostrOrderService {
       providerFee: order.providerFee,
       platformFee: order.platformFee,
       total: order.total,
-      metadata: order.metadata,
     );
   }
 
@@ -2388,8 +3883,8 @@ class NostrOrderService {
         'providerId': (providerId ?? order.providerId) == keychain.public
             ? null
             : (providerId ?? order.providerId),
-        'createdAt': order.createdAt.toIso8601String(),
-        'updatedAt': DateTime.now().toIso8601String(),
+        'createdAt': order.createdAt.toUtc().toIso8601String(),
+        'updatedAt': DateTime.now().toUtc().toIso8601String(),
       });
 
       final event = Event.from(
@@ -2422,13 +3917,30 @@ class NostrOrderService {
   }
 
   /// Provider aceita uma ordem
+  ///
+  /// v983 [P3]: [acceptedAt] é o horário do TOQUE do provedor, não o horário
+  /// em que o evento terminou de ser montado.
+  ///
+
+  ///
+
+  /// 21:05:22 — 8,4 s depois, sendo 4,15 s só no probe de relays do v802.
+
+  /// e perdeu por causa do app.**
+  ///
+  /// O vencedor canônico é decidido por `acceptedAt` (menor vence). Usando o
+  /// horário do toque, o provedor que tocou primeiro ganha a corrida mesmo
+  /// que o evento chegue ao relay alguns segundos depois.
   Future<bool> acceptOrderOnNostr({
     required Order order,
     required String providerPrivateKey,
+    DateTime? acceptedAt,
   }) async {
     try {
       
       final keychain = Keychain(providerPrivateKey);
+      // v983 [P3]: horário do toque (ou agora, se o chamador não informou).
+      final tapAt = acceptedAt ?? DateTime.now();
       
       final content = jsonEncode({
         'type': 'bro_accept',
@@ -2436,7 +3948,7 @@ class NostrOrderService {
         'orderEventId': order.eventId,
         'providerId': keychain.public,
         'userPubkey': order.userPubkey ?? '', // v512: Include for watchtower routing
-        'acceptedAt': DateTime.now().toIso8601String(),
+        'acceptedAt': tapAt.toIso8601String(),
       });
 
       // Construir tags - só incluir 'e' se tivermos eventId válido (64 chars hex)
@@ -2462,6 +3974,10 @@ class NostrOrderService {
         tags: tags,
         content: content,
         privkey: keychain.private,
+        // v983 [P3]: `created_at` = horário do toque. Sem isto o relay e o
+        // watchtower usariam o horário da assinatura (até 8 s depois) e o
+        // provedor que tocou primeiro perderia a corrida.
+        createdAt: tapAt.millisecondsSinceEpoch ~/ 1000,
       );
 
       
@@ -2514,12 +4030,31 @@ class NostrOrderService {
     required String proofImageBase64,
     String? providerInvoice, // Invoice Lightning para o provedor receber pagamento
     String? e2eId, // v236: E2E ID do PIX para validação cruzada
+    String? confirmationCode, // v890b: código informado pelo provedor (não é E2E)
+    // v1000: o reenvio do comprovante (comprovante sumido dos relays) não
+    // publica invoice_refresh: a renovação v447 já mantém a invoice nova.
+    bool publicarInvoiceRefresh = true,
   }) async {
     try {
       // v337: Validar tamanho da imagem (máximo 500KB em base64)
       final imageSizeBytes = proofImageBase64.length * 3 ~/ 4; // base64 → bytes approx
       if (imageSizeBytes > 500 * 1024) {
         broLog('❌ Comprovante muito grande: ${(imageSizeBytes / 1024).toStringAsFixed(0)}KB (máx 500KB)');
+        return false;
+      }
+
+      // v890 [CRÍTICO]: o campo `proofImage` só pode carregar IMAGEM.
+      //
+      // Builds antigos publicavam o código de confirmação / E2E ID aqui quando
+      // o provedor não anexava foto (provider_order_detail_screen.dart:1179).
+      // O comprador recebia um base64 curto, `base64Decode` não lançava e
+
+
+      //
+      // Recusar aqui impede que o bug volte por qualquer caminho novo.
+      if (!ProofPayload.isImageBase64(proofImageBase64)) {
+        broLog('❌ [v890] complete RECUSADO: proofImage não é imagem '
+            '(${proofImageBase64.length} chars). Código/E2E ID não substitui a foto.');
         return false;
       }
 
@@ -2605,7 +4140,15 @@ class NostrOrderService {
         contentMap['proofImage'] = '[encrypted:nip44v2]'; // Marcador para clientes antigos
         contentMap['encryption'] = 'nip44v2';
       } else {
-        contentMap['proofImage'] = proofImageBase64;
+        // v1003: NUNCA em texto claro. Até aqui o envio original publicava a
+        // foto aberta quando não sabia quem era o comprador ("melhor que
+        // perder a prova"). Varredura de 09/12: 27 comprovantes abertos de 11
+        // provedores (14 a 18/11), todos com o comprador vazio — ordens da
+        // lista rápida do watchtower. A foto continua no aparelho do provedor,
+        // que recebe o erro e tenta de novo.
+        broLog('⛔ v1003: comprovante de ${order.id.substring(0, 8)} NÃO '
+            'publicado — sem cifra para o comprador (não vai em texto claro)');
+        return false;
       }
       
       // Incluir invoice do provedor se fornecido
@@ -2613,9 +4156,93 @@ class NostrOrderService {
         contentMap['providerInvoice'] = providerInvoice;
       }
       
-      // v236: Incluir E2E ID do PIX se fornecido
+      // v943: E2E ID do PIX NÃO vai mais em claro.
+      //
+      // O E2E é dado bancário do comprador: identifica a transação no
+      // Banco Central (ISPB + data/hora + sufixo). Publicado em claro num
+      // relay público, qualquer um correlaciona a ordem com a transação
+      // bancária real — e o relay é permanente (NIP-40 removido no v864).
+      //
+      // Agora vai cifrado NIP-44 para as partes que precisam dele:
+      //   - comprador (dono da ordem)
+      //   - admin/mediador (validação em disputa)
+      // O provedor já conhece o E2E (foi ele quem digitou).
+      //
+      // Mesmo padrão do proofImage_nip44. O campo `e2eId` em claro
+      // permanece como marcador para builds antigas (mesma técnica do
+      // `proofImage: '[encrypted:nip44v2]'`).
       if (e2eId != null && e2eId.isNotEmpty) {
-        contentMap['e2eId'] = e2eId;
+        var e2eEncrypted = false;
+        if (effectiveUserPubkey != null && effectiveUserPubkey.isNotEmpty) {
+          try {
+            contentMap['e2eId_nip44'] = _nip44.encryptBetween(
+              e2eId,
+              keychain.private,
+              effectiveUserPubkey,
+            );
+            e2eEncrypted = true;
+          } catch (e) {
+            broLog('⚠️ Falha ao cifrar e2eId para o comprador: $e');
+          }
+        }
+        if (AppConfig.adminPubkey.isNotEmpty) {
+          try {
+            contentMap['e2eId_admin_nip44'] = _nip44.encryptBetween(
+              e2eId,
+              keychain.private,
+              AppConfig.adminPubkey,
+            );
+            e2eEncrypted = true;
+          } catch (e) {
+            broLog('⚠️ Falha ao cifrar e2eId para o admin: $e');
+          }
+        }
+        if (e2eEncrypted) {
+          contentMap['e2eId'] = '[encrypted:nip44v2]';
+        } else {
+          // v1003: sem cifra, o E2E não vai (antes ia em claro). Ele continua
+          // no aparelho do provedor, que o digitou.
+          broLog('⚠️ e2eId sem destinatário para cifrar — omitido do evento');
+        }
+      }
+
+      // v890b: código informado pelo provedor que NÃO é um E2E do BCB.
+      // Campo próprio para não contaminar a validação de E2E na mediação
+      // (que penaliza -0,30 e marca "provavelmente fabricado").
+      //
+      // v943: também cifrado. Pode ser um identificador bancário (comprovante
+      // de outro banco, ID de transação) — mesmo tratamento do e2eId.
+      if (confirmationCode != null && confirmationCode.isNotEmpty) {
+        var codeEncrypted = false;
+        if (effectiveUserPubkey != null && effectiveUserPubkey.isNotEmpty) {
+          try {
+            contentMap['confirmationCode_nip44'] = _nip44.encryptBetween(
+              confirmationCode,
+              keychain.private,
+              effectiveUserPubkey,
+            );
+            codeEncrypted = true;
+          } catch (e) {
+            broLog('⚠️ Falha ao cifrar confirmationCode para o comprador: $e');
+          }
+        }
+        if (AppConfig.adminPubkey.isNotEmpty) {
+          try {
+            contentMap['confirmationCode_admin_nip44'] = _nip44.encryptBetween(
+              confirmationCode,
+              keychain.private,
+              AppConfig.adminPubkey,
+            );
+            codeEncrypted = true;
+          } catch (e) {
+            broLog('⚠️ Falha ao cifrar confirmationCode para o admin: $e');
+          }
+        }
+        if (codeEncrypted) {
+          contentMap['confirmationCode'] = '[encrypted:nip44v2]';
+        } else {
+          broLog('⚠️ confirmationCode sem destinatário — omitido do evento');
+        }
       }
       
       final content = jsonEncode(contentMap);
@@ -2710,7 +4337,8 @@ class NostrOrderService {
       // Era exatamente o bug do leandrogehlen (order 92a2fdeb): complete só
       // aceito em 1 de 6 relays; cliente em outros relays nunca viu o invoice
       // e nunca disparou autopay.
-      if (anySuccess && providerInvoice != null && providerInvoice.isNotEmpty &&
+      if (anySuccess && publicarInvoiceRefresh &&
+          providerInvoice != null && providerInvoice.isNotEmpty &&
           (order.userPubkey ?? '').isNotEmpty) {
         unawaited(
           publishInvoiceRefresh(
@@ -2884,9 +4512,15 @@ class NostrOrderService {
   List<Order> _buildPendingOrdersFromSnapshot(List<Map<String, dynamic>> snapshot) {
     final now = DateTime.now();
     final orders = <Order>[];
+    // Um registro conflitante veta a oferta só neste snapshot. Não alterar
+    // a blocklist local nem ocultar a consulta independente aos relays.
+    final excluded = <String>{
+      for (final row in snapshot)
+        if (row['unavailable'] == true) row['id']?.toString() ?? '',
+    };
     for (final raw in snapshot) {
       final id = raw['id']?.toString() ?? '';
-      if (id.isEmpty || _blockedOrderIds.contains(id)) continue;
+      if (id.isEmpty || _blockedOrderIds.contains(id) || excluded.contains(id)) continue;
       final createdAt = DateTime.tryParse(raw['createdAt']?.toString() ?? '') ??
           (raw['created_at'] != null
               ? DateTime.fromMillisecondsSinceEpoch((raw['created_at'] as int) * 1000)
@@ -3208,7 +4842,7 @@ class NostrOrderService {
             status = 'awaiting_confirmation';
           }
           
-          final providerId = content['providerId'] as String? ?? event['pubkey'] as String?;
+          final providerId = _providerIdDoEvento(content, event);
           final providerInvoice = content['providerInvoice'] as String?;
           final proofImage = content['proofImage'] as String?;
           final proofImageNip44 = content['proofImage_nip44'] as String?;
@@ -3221,6 +4855,10 @@ class NostrOrderService {
             'eventAuthorPubkey': event['pubkey'] as String?,
             'proofImage': proofImage,
             'proofImage_nip44': proofImageNip44,
+            // v962b: destinatario do comprovante. Sem isso o app tenta
+            // decifrar comprovante de ordem em que NAO e o destinatario
+            // (corrida perdida) e loga "HMAC invalido" a cada sync.
+            'proofRecipientPubkey': content['recipientPubkey'] as String?,
             'encryption': encryption,
             'providerInvoice': providerInvoice,
             'completedAt': content['completedAt'],
@@ -3235,6 +4873,106 @@ class NostrOrderService {
     }
     
     return updates;
+  }
+
+  /// v1000: conclusões (`completed`) que o COMPRADOR assinou para estas
+  /// ordens, buscadas por id e SEM `since`.
+  ///
+  /// O sync normal só olha os meus updates dos últimos 14 dias (v956). Uma
+  /// ordem gravada com status que o app não conhece não anda, e quando a
+  /// conclusão sai da janela o app não vê mais que eu mesmo confirmei.
+
+  /// o saldo como ordem em aberto.
+  ///
+  /// Devolve orderId -> created_at (segundos) da conclusão mais recente.
+  Future<Map<String, int>> fetchConclusoesDoComprador(
+    String compradorPubkey,
+    List<String> orderIds,
+  ) async {
+    final conclusoes = <String, int>{};
+    if (compradorPubkey.isEmpty || orderIds.isEmpty) return conclusoes;
+    final ids = orderIds.toSet();
+    final vivos = <String>[..._relays, ..._fallbackRelays]
+        .where((r) => !_isRelayDead(r))
+        .toList();
+    final relays =
+        vivos.isEmpty ? <String>[..._relays, ..._fallbackRelays] : vivos;
+    final porRelay = await Future.wait(relays.map((relay) async {
+      try {
+        return await _fetchFromRelayWithSince(
+          relay,
+          kinds: [kindBroPaymentProof],
+          authors: [compradorPubkey],
+          tags: {'#r': ids.toList()},
+          since: null,
+          limit: ids.length * 5,
+        ).timeout(const Duration(seconds: 30),
+            onTimeout: () => <Map<String, dynamic>>[]);
+      } catch (_) {
+        return <Map<String, dynamic>>[];
+      }
+    }));
+    for (final eventos in porRelay) {
+      for (final e in eventos) {
+        // O relay pode ignorar o filtro: só vale o que o comprador assinou.
+        if (e['pubkey'] != compradorPubkey) continue;
+        try {
+          final c = e['parsedContent'] ?? jsonDecode(e['content'] as String);
+          if (c is! Map) continue;
+          if (c['type'] != 'bro_order_update' || c['status'] != 'completed') {
+            continue;
+          }
+          final id = c['orderId'];
+          if (id is! String || !ids.contains(id)) continue;
+          final ts = e['created_at'] as int? ?? 0;
+          if (ts > (conclusoes[id] ?? 0)) conclusoes[id] = ts;
+        } catch (_) {}
+      }
+    }
+    return conclusoes;
+  }
+
+  /// v1000: o MEU 30081 desta ordem, COM a imagem, está em algum relay?
+  ///
+  /// `true`: está. `false`: os relays que responderam (EOSE) não têm, ou só
+
+  /// `null`: nenhum relay respondeu — quem chama NÃO republica às cegas.
+  ///
+  /// Um relay por vez, parando no primeiro que tem: cada resposta traz o
+  /// evento inteiro (~90 KB com a foto). Basta um relay ter para o comprador
+  /// ver (ele consulta todos).
+  Future<bool?> meuComprovanteNosRelays(
+    String orderId,
+    String minhaPubkey,
+  ) async {
+    var responderam = 0;
+    for (final relay in _relaysParaBuscaDeProva()) {
+      try {
+        final r = await _fetchFromRelayWithSinceEose(
+          relay,
+          kinds: [kindBroComplete],
+          authors: [minhaPubkey],
+          tags: {
+            '#d': ['${orderId}_complete']
+          },
+          limit: 1,
+        ).timeout(const Duration(seconds: 30),
+            onTimeout: () => (events: <Map<String, dynamic>>[], eose: false));
+        if (r.eose) responderam++;
+        for (final e in r.events) {
+          if (e['pubkey'] != minhaPubkey) continue;
+          final c = e['parsedContent'] ?? jsonDecode(e['content'] as String);
+          if (c is! Map || c['orderId'] != orderId) continue;
+          final cifrado = c['proofImage_nip44'];
+          final claro = c['proofImage'];
+          if ((cifrado is String && cifrado.length >= 1000) ||
+              (claro is String && ProofPayload.isImageBase64(claro))) {
+            return true;
+          }
+        }
+      } catch (_) {}
+    }
+    return responderam == 0 ? null : false;
   }
 
   /// Busca status updates por AUTHOR (pubkey do criador da ordem)
@@ -3348,8 +5086,34 @@ class NostrOrderService {
 
   /// Busca ordens de um usuário específico e retorna como List<Order>
   /// INCLUI merge com eventos de UPDATE para obter status correto
+  /// v1003: ordens MINHAS cujo evento de ordem (30078) nos relays ainda traz
+  /// `metadata`. Os builds até 05/12 publicavam ali o comprovante ABERTO
+  /// (`proofImage`/`paymentProof`), o cifrado e mais — ~200 KB por ordem,
+  /// baixados de novo a cada sync. Atualizado a cada [fetchUserOrders]; o
+  /// OrderProvider republica essas ordens sem o campo.
+  Set<String> ordensComMetadataNoRelay = <String>{};
+
+  static String? _idComMetadataPublico(Map<String, dynamic> evento) {
+    try {
+      final content = evento['parsedContent'] ?? jsonDecode(evento['content']);
+      final meta = content['metadata'];
+      if (meta is! Map || meta.isEmpty) return null;
+      final id = content['orderId'];
+      return id is String && id.isNotEmpty ? id : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<List<Order>> fetchUserOrders(String pubkey) async {
     final rawOrders = await _fetchUserOrdersRaw(pubkey);
+    final comMetadata = <String>{};
+    for (final e in rawOrders) {
+      if (e['pubkey'] != pubkey) continue;
+      final id = _idComMetadataPublico(e);
+      if (id != null) comMetadata.add(id);
+    }
+    ordensComMetadataNoRelay = comMetadata;
     
     // Buscar eventos de UPDATE para obter status mais recente
     final statusUpdates = await _fetchAllOrderStatusUpdates();
@@ -3405,39 +5169,78 @@ class NostrOrderService {
     // sincronização do modo provedor. Paralelizando, vai a no máx ~5s.
     final allEvents = <Map<String, dynamic>>[];
     final seenIds = <String>{};
+    // v954: since POR RELAY. Cada relay tem o seu, que so avanca quando
+    // aquele relay respondeu de verdade (EOSE).
     final fourteenDaysAgo = DateTime.now().subtract(const Duration(days: 14));
-    final statusSince = (fourteenDaysAgo.millisecondsSinceEpoch / 1000).floor();
+    final int sinceInicial =
+        (fourteenDaysAgo.millisecondsSinceEpoch / 1000).floor();
+    int sinceForRelay(String relay) {
+      final last = _statusUpdatesSinceByRelay[relay];
+      if (last == null) return sinceInicial;
+      return last - _statusUpdatesSinceSlackSec;
+    }
 
     // v810: + fallback relays — o 30081 (comprovante) às vezes só existe em
     // 1 relay; se ele não responder no ciclo, o proof se perde NAQUELE ciclo
     // e o sintoma persiste (mesmo gap do fetchOrderUpdatesForUser v810).
-    final relayTasks = <String>[..._relays, ..._fallbackRelays].map((relay) async {
+    // v950: UMA busca por relay, nao duas.
+    //
+    // Antes eram 2 chamadas IDENTICAS em paralelo (a mesma query, com e sem
+    // `#t`). O auditor mediu ~3,7 MB por busca nos nossos relays (494 eventos,
+    // 40 deles com foto de ~90 KB) -> ~18 MB por ciclo com 7 relays x 2.
+    // No celular isso nao termina em 5s, por isso voltava 0 eventos.
+    //
+    // A busca com `#t` devolve o mesmo que a sem filtro nos nossos relays
+    // (verificado pelo auditor). Ficamos com a com `#t`.
+    // v954: cada relay devolve (eventos, respondeu). `respondeu` so e true
+    // quando o relay mandou EOSE ? falha e timeout NAO contam.
+    final _relaysAndFallback = <String>[..._relays, ..._fallbackRelays];
+    // v958: nao ha mais mapa para limpar ? cada chamada tem o seu sinal.
+    final relayTasks = _relaysAndFallback.map((relay) async {
+      // v983 [P1]: relay sem conexao nao paga timeout. Antes, nos.lol /
+      // nostr.band / nostr.mom (medidos: 3/3 handshake timeout) cobravam o
+      // teto inteiro em TODO ciclo, e o `Future.wait` esperava o mais lento.
+      if (_isRelayDead(relay)) {
+        return (events: <Map<String, dynamic>>[], respondeu: false);
+      }
+      final since = sinceForRelay(relay);
       try {
-        final results = await Future.wait([
-          _fetchFromRelayWithSince(
-            relay,
-            kinds: [kindBroAccept, kindBroPaymentProof, kindBroComplete],
-            tags: {'#t': [broTag]},
-            since: statusSince,
-            limit: 500,
-          ).timeout(const Duration(seconds: 5), onTimeout: () => <Map<String, dynamic>>[]),
-          _fetchFromRelayWithSince(
-            relay,
-            kinds: [kindBroAccept, kindBroPaymentProof, kindBroComplete],
-            since: statusSince,
-            limit: 500,
-          ).timeout(const Duration(seconds: 5), onTimeout: () => <Map<String, dynamic>>[]),
-        ]);
-        final combined = <Map<String, dynamic>>[];
-        for (final list in results) { combined.addAll(list); }
-        return combined;
+        // v983 [P1]: SEM `.timeout(5s, onTimeout: [])`.
+        //
+        // O auditor mediu: apexcord entrega 437 eventos em 0,87 s, bro-relay2
+        // 411 em 0,85 s, primal 317 em 2,1 s. Com ~1.160 eventos para
+        // verificar, o teto de 5 s estourava ANTES de terminar e o
+        // `onTimeout` devolvia lista vazia — jogando fora tudo que já tinha
+        // chegado. Era o mesmo bug que o v906 corrigiu no
+        // `_fetchProviderOrdersRaw`.
+        //
+        // `_fetchFromRelayWithSinceEose` já encerra sozinho: ociosidade de 3 s
+        // (6 s com Tor) ou teto de 8 s (24 s com Tor), e devolve o que
+        // recebeu. O `since` continua avançando só com EOSE.
+        final r = await _fetchFromRelayWithSinceEose(
+          relay,
+          kinds: [kindBroAccept, kindBroPaymentProof, kindBroComplete],
+          tags: {'#t': [broTag]},
+          since: since,
+          limit: 500,
+        );
+        // v959: o EOSE vem no RETORNO desta chamada, nao de um campo.
+        return (events: r.events, respondeu: r.eose);
       } catch (_) {
-        return <Map<String, dynamic>>[];
+        return (events: <Map<String, dynamic>>[], respondeu: false);
       }
     }).toList();
 
     final perRelay = await Future.wait(relayTasks);
-    for (final relayEvents in perRelay) {
+    // v954: avancar o since SO dos relays que responderam de verdade.
+    var relaysOk = 0;
+    final nowSec = (DateTime.now().millisecondsSinceEpoch / 1000).floor();
+    for (var idx = 0; idx < perRelay.length; idx++) {
+      final relayEvents = perRelay[idx].events;
+      if (perRelay[idx].respondeu) {
+        relaysOk++;
+        _statusUpdatesSinceByRelay[_relaysAndFallback[idx]] = nowSec;
+      }
       for (final e in relayEvents) {
         final id = e['id'];
         if (id != null && !seenIds.contains(id)) {
@@ -3536,6 +5339,13 @@ class NostrOrderService {
                   'providerId': providerId,
                   'eventAuthorPubkey': event['pubkey'] as String?,
                   'created_at': createdAt,
+                  // v893: desfecho da mediação. A UI usa para mostrar
+                  // "Resolvida por mediação — a favor do usuário/provedor"
+                  // em vez do rótulo genérico do status.
+                  if (content['resolution'] is String)
+                    'resolution': content['resolution'],
+                  if (content['resolutionOutcome'] is String)
+                    'resolutionOutcome': content['resolutionOutcome'],
                 };
               }
               continue;
@@ -3604,6 +5414,11 @@ class NostrOrderService {
                 if (billCodeNip44 != null && billCodeNip44.isNotEmpty) {
                   final prev = updates[orderId];
                   if (prev != null) {
+                    // v1010 (D3): guarda por remetente — o último a chegar não
+                    // apaga o candidato do comprador.
+                    final atualizado = registrarCandidatoDeCodigo(
+                        prev, billCodeNip44, event['pubkey'] as String?);
+                    prev['billCodeCandidates'] = atualizado['billCodeCandidates'];
                     prev['billCode_nip44'] = billCodeNip44;
                     prev['billCode_encryption'] = 'nip44v2';
                     prev['billCode_senderPubkey'] = event['pubkey'] as String?;
@@ -3614,6 +5429,10 @@ class NostrOrderService {
                       'billCode_nip44': billCodeNip44,
                       'billCode_encryption': 'nip44v2',
                       'billCode_senderPubkey': event['pubkey'] as String?,
+                      'billCodeCandidates': {
+                        (event['pubkey'] as String? ?? '').toLowerCase():
+                            billCodeNip44,
+                      },
                       'created_at': createdAt,
                     };
                   }
@@ -3667,7 +5486,7 @@ class NostrOrderService {
               final billCodeNip44 = content['billCode_nip44'] as String?;
               
               // providerId pode vir do content ou do pubkey do evento (para accepts)
-              final providerId = content['providerId'] as String? ?? event['pubkey'] as String?;
+              final providerId = _providerIdDoEvento(content, event);
               
               // IMPORTANTE: Guardar quem publicou o evento para verificar se foi o próprio usuário
               final eventAuthorPubkey = event['pubkey'] as String?;
@@ -3676,6 +5495,18 @@ class NostrOrderService {
               // Isso garante que proof NUNCA se perde por ordem de processamento de eventos
               final previousUpdate = updates[orderId];
               final accum = proofAccumulator[orderId];
+              // v1010 (D3): candidatos de código por remetente (o último não
+              // apaga o do comprador).
+              final candidatosCodigo = <String, String>{
+                ...?((previousUpdate?['billCodeCandidates'] as Map?)?.map(
+                    (k, v) => MapEntry(k.toString(), v.toString()))),
+              };
+              if (billCodeNip44 != null && billCodeNip44.isNotEmpty) {
+                final s = (eventAuthorPubkey ?? '').toLowerCase();
+                if (RegExp(r'^[0-9a-f]{64}$').hasMatch(s)) {
+                  candidatosCodigo[s] = billCodeNip44;
+                }
+              }
               updates[orderId] = {
                 'orderId': orderId,
                 'status': status,
@@ -3687,6 +5518,7 @@ class NostrOrderService {
                 'providerInvoice': providerInvoice ?? previousUpdate?['providerInvoice'] ?? accum?['providerInvoice'],
                 'completedAt': content['completedAt'] ?? previousUpdate?['completedAt'] ?? accum?['completedAt'],
                 'billCode_nip44': billCodeNip44 ?? previousUpdate?['billCode_nip44'] ?? accum?['billCode_nip44'],
+                if (candidatosCodigo.isNotEmpty) 'billCodeCandidates': candidatosCodigo,
                 // v718: o autor DA PROVA — explícito. O update mais novo pode
                 // ser um republish sem prova de OUTRO autor; sem este campo o
                 // providerId ficava poluído (caso 58ebf198: prova de 95a800b7
@@ -3702,17 +5534,30 @@ class NostrOrderService {
     
     broLog('📋 _fetchAllOrderStatusUpdates: ${updates.length} ordens com updates');
     
+    // v983 [P1]: MESCLAR no acumulado da sessão, não substituir.
+    //
+    // Com o `since` avançando de verdade, `updates` traz só a janela recente.
+    // Substituir o cache (como antes) faria o status das ordens mais antigas
+    // desaparecer — ordem `completed` de ontem voltaria a `pending`.
+    final acumulado = mergeAccumulatedForV983(updates);
+    broLog('📋 v983: acumulado com ${acumulado.length} ordens '
+        '(${updates.length} neste ciclo)');
+
     // PERFORMANCE: Salvar no cache para evitar chamadas redundantes
-    _statusUpdatesCache = updates;
+    _statusUpdatesCache = acumulado;
     _statusUpdatesCacheTime = DateTime.now();
+    // v954: o since ja foi avancado POR RELAY no laco acima.
+    if (relaysOk == 0) {
+      broLog('[v954] nenhum relay entregou EOSE ? since NAO avanca');
+    }
     
     // Completar o lock para liberar chamadores concorrentes
     if (_statusUpdatesFetching != null && !_statusUpdatesFetching!.isCompleted) {
-      _statusUpdatesFetching!.complete(updates);
+      _statusUpdatesFetching!.complete(acumulado);
     }
     _statusUpdatesFetching = null;
     
-    return updates;
+    return acumulado;
     } catch (e) {
       // Em caso de erro, liberar o lock e retornar cache ou vazio
       final fallback = _statusUpdatesCache ?? <String, Map<String, dynamic>>{};
@@ -3727,6 +5572,13 @@ class NostrOrderService {
   /// Aplica o status mais recente de um update a uma ordem
   /// Aplica updates de status do Nostr a uma ordem
   /// [userPrivateKey]: Se fornecido, descriptografa proofImage NIP-44
+  /// v1004: hook de teste para [_applyStatusUpdate].
+  @visibleForTesting
+  Order debugApplyStatusUpdateForV1004(
+          Order order, Map<String, Map<String, dynamic>> statusUpdates,
+          {String? userPrivateKey}) =>
+      _applyStatusUpdate(order, statusUpdates, userPrivateKey: userPrivateKey);
+
   Order _applyStatusUpdate(Order order, Map<String, Map<String, dynamic>> statusUpdates, {String? userPrivateKey}) {
     final update = statusUpdates[order.id];
     if (update == null) return order;
@@ -3763,36 +5615,69 @@ class NostrOrderService {
       return order.providerId; // já definido: não troca por update tardio
     }
     final providerId = resolveProviderId();
+    if (providerId != null && order.providerId != null &&
+        providerId != order.providerId) {
+    }
     final eventCreatedAt = update['created_at'] as int?; // Nostr event timestamp (Unix seconds)
     final providerInvoice = update['providerInvoice'] as String?; // CRÍTICO: Invoice do provedor
     
     // NIP-44: Descriptografar proofImage se criptografado
-    if (proofImageNip44 != null && proofImageNip44.isNotEmpty && 
+    //
+    // v983 [CPU]: cache por (ordem, texto cifrado) + trava de destinatario.
+    //
+    // O auditor mediu 171 descriptografias/h contra 1/h no v982, e 86
+    // falhas/h. Cada NIP-44 custa ~90 ms no isolate da UI. As falhas eram
+    // ordens onde EU nao sou o destinatario: o ciphertext e NIP-44 entre
+    // comprador e provedor, e tentar decifrar com a minha chave sempre falha.
+    if (proofImageNip44 != null && proofImageNip44.isNotEmpty &&
         encryption == 'nip44v2' && userPrivateKey != null) {
       final senderPubkey = update['eventAuthorPubkey'] as String? ?? providerId;
-      if (senderPubkey != null) {
-        try {
-          proofImage = _nip44.decryptBetween(proofImageNip44, userPrivateKey, senderPubkey);
-          broLog('🔓 proofImage descriptografado com NIP-44');
-        } catch (e) {
-          // Fallback: se o usuário atual é o autor do evento (provedor),
-          // usar o userPubkey da ordem como contraparte para ECDH
-          if (order.userPubkey != null && order.userPubkey!.isNotEmpty) {
-            try {
-              proofImage = _nip44.decryptBetween(proofImageNip44, userPrivateKey, order.userPubkey!);
-              broLog('🔓 proofImage descriptografado com NIP-44 (via order.userPubkey)');
-            } catch (e2) {
-              broLog('⚠️ Falha ao descriptografar proofImage (ambas tentativas): $e / $e2');
-              proofImage = null;
+      // So tento se sou parte da ordem (comprador ou provedor).
+      final meuPubkey = Keychain(userPrivateKey).public;
+      final souParte = order.userPubkey == meuPubkey ||
+          order.providerId == meuPubkey ||
+          senderPubkey == meuPubkey;
+      if (senderPubkey != null && souParte) {
+        // v983 [MEM]: hash do ciphertext na chave (a chave crua tinha
+        // ~90 KB x 200 entradas).
+        final cacheKey = '${order.id}|${proofImageNip44.hashCode}';
+        final doCache = _proofDecryptCache[cacheKey];
+        if (doCache != null) {
+          proofImage = doCache.isEmpty ? null : doCache;
+        } else {
+          try {
+            proofImage =
+                _nip44.decryptBetween(proofImageNip44, userPrivateKey, senderPubkey);
+            broLog('\u{1F513} proofImage descriptografado com NIP-44');
+            _proofDecryptCache[cacheKey] = proofImage ?? '';
+            if (_proofDecryptCache.length > 200) {
+              _proofDecryptCache.remove(_proofDecryptCache.keys.first);
             }
-          } else {
-            broLog('⚠️ Falha ao descriptografar proofImage: $e');
-            proofImage = null;
+          } catch (e) {
+            // Fallback: se o usuario atual e o autor do evento (provedor),
+            // usar o userPubkey da ordem como contraparte para ECDH
+            if (order.userPubkey != null && order.userPubkey!.isNotEmpty) {
+              try {
+                proofImage = _nip44.decryptBetween(
+                    proofImageNip44, userPrivateKey, order.userPubkey!);
+                broLog('\u{1F513} proofImage descriptografado com NIP-44 (via order.userPubkey)');
+                _proofDecryptCache[cacheKey] = proofImage ?? '';
+              } catch (e2) {
+                broLog('\u26A0\uFE0F Falha ao descriptografar proofImage (ambas tentativas): $e / $e2');
+                proofImage = null;
+                // Guardar o fracasso: nao tentar de novo a cada ciclo.
+                _proofDecryptCache[cacheKey] = '';
+              }
+            } else {
+              broLog('\u26A0\uFE0F Falha ao descriptografar proofImage: $e');
+              proofImage = null;
+              _proofDecryptCache[cacheKey] = '';
+            }
           }
         }
       }
     }
-    
+
     // Se proofImage é o marcador de criptografia, não usar como imagem
     if (proofImage != null && proofImage.startsWith('[encrypted:')) {
       proofImage = null;
@@ -3802,11 +5687,39 @@ class NostrOrderService {
     String? decryptedBillCode;
     final billCodeNip44 = update['billCode_nip44'] as String?;
     final billCodeEncryption = update['billCode_encryption'] as String?;
-    if (billCodeNip44 != null && billCodeNip44.isNotEmpty && userPrivateKey != null) {
-      final senderPubkey = update['billCode_senderPubkey'] as String? ?? order.userPubkey;
+    // v1004: código de quem não é o comprador conhecido não entra (mesma
+    // regra de OrderProvider.codigoDeOutraPessoa) — qualquer chave cifra um
+    // "código" para o provedor e trocaria a conta que ele vai pagar.
+    // v1010 (D3): com candidatos por remetente, o do comprador é preferido
+    // mesmo que um estranho tenha publicado depois.
+    final remetenteDoCodigo = update['billCode_senderPubkey'] as String?;
+    final donoDaOrdem = order.userPubkey ?? '';
+    String? euMesmo;
+    try {
+      if (userPrivateKey != null) euMesmo = Keychain(userPrivateKey).public;
+    } catch (_) {}
+    final codigoDeOutro = RegExp(r'^[0-9a-f]{64}$').hasMatch(donoDaOrdem) &&
+        donoDaOrdem != euMesmo &&
+        remetenteDoCodigo != null &&
+        remetenteDoCodigo.isNotEmpty &&
+        remetenteDoCodigo != donoDaOrdem;
+    if (codigoDeOutro) {
+      broLog('🛡️ v1004: código de ${remetenteDoCodigo.substring(0, 8)} ignorado em ${order.id.substring(0, 8)} — não é o comprador');
+    }
+    final escolhido = escolherCodigoDoComprador(update, donoDaOrdem);
+    final blobParaDecifrar = escolhido?.blob ?? billCodeNip44;
+    final remetenteParaDecifrar = escolhido?.sender ?? remetenteDoCodigo;
+    final escolhidoEhDoComprador = escolhido != null &&
+        RegExp(r'^[0-9a-f]{64}$').hasMatch(donoDaOrdem) &&
+        escolhido.sender == donoDaOrdem.toLowerCase();
+    if ((!codigoDeOutro || escolhidoEhDoComprador) &&
+        blobParaDecifrar != null &&
+        blobParaDecifrar.isNotEmpty &&
+        userPrivateKey != null) {
+      final senderPubkey = remetenteParaDecifrar ?? order.userPubkey;
       if (senderPubkey != null && senderPubkey.isNotEmpty) {
         try {
-          decryptedBillCode = _nip44.decryptBetween(billCodeNip44, userPrivateKey, senderPubkey);
+          decryptedBillCode = _nip44.decryptBetween(blobParaDecifrar, userPrivateKey, senderPubkey);
           broLog('🔐 billCode descriptografado via NIP-44 para ordem ${order.id.substring(0, 8)}');
         } catch (e) {
           broLog('⚠️ Falha ao descriptografar billCode NIP-44: $e');
@@ -3862,9 +5775,11 @@ class NostrOrderService {
         updatedMetadata['providerInvoice'] = providerInvoice;
       }
       // v438: Preservar billCode NIP-44 para re-descriptografia futura
-      if (billCodeNip44 != null && billCodeNip44.isNotEmpty) {
-        updatedMetadata['billCode_nip44'] = billCodeNip44;
-        updatedMetadata['billCode_senderPubkey'] = update['billCode_senderPubkey'] as String? ?? order.userPubkey;
+      // v1010 (D3): guarda o candidato escolhido (o do comprador, se houver).
+      if (blobParaDecifrar != null && blobParaDecifrar.isNotEmpty) {
+        updatedMetadata['billCode_nip44'] = blobParaDecifrar;
+        updatedMetadata['billCode_senderPubkey'] =
+            remetenteParaDecifrar ?? update['billCode_senderPubkey'] as String? ?? order.userPubkey;
       }
       
       return Order(
@@ -3889,9 +5804,10 @@ class NostrOrderService {
     // v438: Even if no status change, apply decrypted billCode if available
     if (decryptedBillCode != null && decryptedBillCode.isNotEmpty) {
       final updatedMetadata = Map<String, dynamic>.from(order.metadata ?? {});
-      if (billCodeNip44 != null) {
-        updatedMetadata['billCode_nip44'] = billCodeNip44;
-        updatedMetadata['billCode_senderPubkey'] = update['billCode_senderPubkey'] as String? ?? order.userPubkey;
+      if (blobParaDecifrar != null) {
+        updatedMetadata['billCode_nip44'] = blobParaDecifrar;
+        updatedMetadata['billCode_senderPubkey'] =
+            remetenteParaDecifrar ?? update['billCode_senderPubkey'] as String? ?? order.userPubkey;
       }
       return Order(
         id: order.id,
@@ -3921,8 +5837,6 @@ class NostrOrderService {
     final orders = <Map<String, dynamic>>[];
     final seenIds = <String>{};
 
-    for (final r in _relays) {
-    }
     
     // IMPORTANTE: Buscar ordens dos últimos 45 dias (aumentado de 14)
     // Isso garante que ordens mais antigas ainda disponíveis sejam encontradas
@@ -4126,7 +6040,16 @@ class NostrOrderService {
   /// Busca eventos de aceitação e comprovante direcionados a um usuário
   /// Isso permite que o usuário veja quando um Bro aceitou sua ordem ou enviou comprovante
   /// PERFORMANCE: Busca em todos os relays EM PARALELO
-  Future<Map<String, Map<String, dynamic>>> fetchOrderUpdatesForUser(String userPubkey, {List<String>? orderIds}) async {
+  /// [idsResolvidosParaD] = ordens terminais com comprovante guardado. Elas
+  /// saem do `#d` do complete e do aceite (v983 [F2a]) — o `#r` continua
+  /// com todos.
+  Future<Map<String, Map<String, dynamic>>> fetchOrderUpdatesForUser(
+    String userPubkey, {
+    List<String>? orderIds,
+    Set<String>? idsResolvidosParaD,
+  }) async {
+    // v983 [F2]: tempo por fase (a rajada de ~6 s na thread da tela).
+    final swTotal = Stopwatch()..start();
     final updates = <String, Map<String, dynamic>>{}; // orderId -> latest update
     
     // PERFORMANCE v1.0.129+218: Se não há ordens ativas para buscar, retornar vazio
@@ -4153,31 +6076,61 @@ class NostrOrderService {
     // Consultar só os 5 principais deixava o comprovante invisível por MUITOS
     // ciclos quando esse relay não respondia (caso cdbd6089/ac6ae697, v809 não
     // resolveu). Mesmo modelo v646 de _fetchTargetedStatusUpdates.
-    final relayTasks = <String>[..._relays, ..._fallbackRelays].map((relay) async {
+    // v983 [F2]: relay MORTO (v961) nao entra. Medido: os 3 relays bons
+    // respondem em 2,2-2,8 s; nos.lol / nostr.band / nostr.mom pagam 10,4 s
+    // e o `Future.wait` espera o mais lento. Era essa a rajada de ~6 s.
+    final relaysParaBusca = <String>[..._relays, ..._fallbackRelays]
+        .where((r) => !_isRelayDead(r))
+        .toList();
+    final relayTasks = (relaysParaBusca.isEmpty
+            ? <String>[..._relays, ..._fallbackRelays]
+            : relaysParaBusca)
+        .map((relay) async {
       try {
         // v886 [PERF-SYNC-2]: TODOS os filtros numa ÚNICA conexão WebSocket.
         // Antes, cada filtro abria seu próprio socket (handshake ~500ms cada).
         // Com 18 ordens ativas isso chegava a ~49 conexões só neste fetch.
         // Agora: 1 socket, N REQ, 1 EOSE por subscription.
+        // v956: `since` incremental na busca #p.
+        //
+        // O auditor mediu: a busca `#p = eu` trazia as fotos de comprovante
+        // (kind 30081, ~87 KB cada) de TODAS as ordens, inclusive as
+        // concluidas — 152 eventos por ciclo. As ordens em andamento ja
+        // recebem aceite e comprovante pelas buscas por id (#d e #r).
+        //
+        // Correcao: tirar o 30081 da busca #p e usar `since` nela. As
+        // buscas por id ficam SEM since (sao poucas e cobrem o que a
+        // incremental perder.
+        final sinceP = _orderUpdatesSinceForRelay(relay);
         final filters = <Map<String, dynamic>>[
-          // 1. Eventos direcionados ao usuário (accept/complete/proof)
+          // 1. Eventos direcionados ao usuario (accept + status update).
+          //    v956: SEM kindBroComplete (30081) — o comprovante com foto
+          //    de ~87 KB vem por #d, que ja e buscado abaixo.
           {
-            'kinds': [kindBroAccept, kindBroPaymentProof, kindBroComplete],
+            'kinds': [kindBroAccept, kindBroPaymentProof],
             '#p': [userPubkey],
+            'since': sinceP,
             'limit': 200,
           },
-          // 2. Eventos do PRÓPRIO USUÁRIO (kind 30080 — status updates publicados por mim)
+          // 2. Eventos do PROPRIO USUARIO (kind 30080 — status updates
+          //    publicados por mim). v956: com since.
           {
             'kinds': [kindBroPaymentProof],
             'authors': [userPubkey],
+            'since': sinceP,
             'limit': 100,
           },
         ];
         // 3. Buscar por #r (orderId) para updates do provedor sem tag #p
         if (activeOrderIdSet != null && activeOrderIdSet.isNotEmpty) {
+          // v983 [PERF]: `since` tambem aqui. Medido: 18-30 eventos 30080
+          // por ciclo so neste filtro, os MESMOS ja processados. O status
+          // de uma ordem nao muda para tras; o acumulado cobre o que a
+          // janela perder.
           filters.add({
             'kinds': [kindBroPaymentProof],
             '#r': activeOrderIdSet.toList(),
+            'since': sinceP,
             'limit': 100,
           });
           // v812: 4. COMPLETES por #d — RAIZ do "travado em Bro encontrado" /
@@ -4186,12 +6139,23 @@ class NostrOrderService {
           // vindas do snapshot API (R5b) carregam userPubkey '' no provedor →
           // o complete sai com #p VAZIO e a estratégia 1 (#p=eu) nunca o vê.
           // #d={id}_complete é indexado e não depende de #p nenhum.
-          final ids = activeOrderIdSet.toList();
+          // v983 [F2a]: tirar do `#d` as ordens terminais com comprovante
+          // guardado. O `#r` continua com TODOS os ids.
+          final ids = activeOrderIdSet
+              .where((id) => !(idsResolvidosParaD?.contains(id) ?? false))
+              .toList();
           // v888: chunkIds garante nenhum chunk vazio (bug do v812/v815d).
           for (final chunk in chunkIds(ids, 15)) {
             filters.add({
               'kinds': [kindBroComplete],
               '#d': chunk.map((id) => '${id}_complete').toList(),
+              // v983 [PERF]: SEM since de proposito.
+              //
+              // O complete carrega a PROVA (foto do comprovante) e e o
+              // evento que destrava "concluida sem comprovante" (v812). Se
+              // um relay receber o evento DEPOIS de o `since` avancar, a
+              // janela o perderia para sempre. Medido: so 3 eventos por
+              // ciclo — nao e o que pesa.
               'limit': 50,
             });
           }
@@ -4204,15 +6168,41 @@ class NostrOrderService {
             filters.add({
               'kinds': [kindBroAccept],
               '#d': chunk.map((id) => '${id}_accept').toList(),
+              // v983 [PERF]: SEM since, mesma razao do complete acima.
+              // O aceite e o que destrava "aguardando Bro" (v815d); perder
+              // um por causa da janela custa mais que os ~20 eventos/ciclo.
               'limit': 50,
             });
           }
         }
         // v886: 1 socket, N REQ.
-        final results = await _fetchMultipleFromRelay(relay, filters);
+        final swRelay = Stopwatch()..start();
+        final r = await _fetchMultipleFromRelayEose(relay, filters);
+        // v983 [F2]: registrar a saude TAMBEM nas buscas. Antes o
+        // `_recordRelayConnection` so era chamado na publicacao, entao um
+        // relay morto nunca entrava em cooldown por causa das buscas e
+        // pagava 10 s em TODO ciclo.
+        _recordRelayConnection(relay, r.eoseAll);
+        if (debugPerfLogForV983) {
+          broLog('[PERF-RELAY] $relay: ${swRelay.elapsedMilliseconds}ms, '
+              '${r.lists.fold<int>(0, (a, l) => a + l.length)} eventos, '
+              'eoseAll=${r.eoseAll}');
+        }
         final combined = <Map<String, dynamic>>[];
-        for (final eventList in results) {
-          combined.addAll(eventList);
+        // v983 [PERF]: marcar de qual filtro veio (diagnostico).
+        for (var fi = 0; fi < r.lists.length; fi++) {
+          final rotulo = fi < filters.length
+              ? _rotuloFiltroV983(filters[fi])
+              : 'f$fi';
+          for (final e in r.lists[fi]) {
+            e['_filtroV983'] = rotulo;
+            combined.add(e);
+          }
+        }
+        // v959: o EOSE vem no RETORNO desta chamada, nao de um campo.
+        if (r.eoseAll) {
+          _orderUpdatesSinceByRelay[relay] =
+              (DateTime.now().millisecondsSinceEpoch / 1000).floor();
         }
         return combined;
       } catch (_) {
@@ -4221,6 +6211,30 @@ class NostrOrderService {
     }).toList();
 
     final perRelayEvents = await Future.wait(relayTasks);
+
+    // v983 [F2]: medir ANTES do dedupe. O `[PERF-FETCH]` conta depois e
+    // esconde as copias repetidas que chegam de cada relay - foi por isso
+    // que os eventos cairam de 59 para 29 e a rajada de ~6 s nao mudou.
+    if (debugPerfLogForV983) {
+      var cruTotal = 0;
+      var bytesCru = 0;
+      var copias = 0;
+      final porRelay = <String, int>{};
+      for (var ri = 0; ri < perRelayEvents.length; ri++) {
+        final relayEvents = perRelayEvents[ri];
+        cruTotal += relayEvents.length;
+        for (final e in relayEvents) {
+          bytesCru += (e['content'] as String?)?.length ?? 0;
+          final id = e['id'];
+          if (id != null && seenIds.contains(id)) copias++;
+        }
+        porRelay['r$ri'] = relayEvents.length;
+      }
+      broLog('[PERF-CRU] $cruTotal eventos crus, '
+          '${(bytesCru / 1024).toStringAsFixed(0)}KB, '
+          '$copias copias (mesmo id de outro relay), porRelay=$porRelay');
+    }
+
     for (final relayEvents in perRelayEvents) {
       for (final e in relayEvents) {
         final id = e['id'];
@@ -4231,6 +6245,29 @@ class NostrOrderService {
       }
     }
 
+    // v983 [PERF]: medir bytes e eventos por filtro. O auditor mediu ~6 s a
+    // 100% na thread da tela aqui, e 10,3 MB baixados em 100 s com a tela
+    // apagada. Sem estes numeros crus, qualquer correcao e chute.
+    if (debugPerfLogForV983) {
+      var bytes = 0;
+      final porKind = <int, int>{};
+      final porFiltro = <String, int>{};
+      for (final e in allEvents) {
+        final len = (e['content'] as String?)?.length ?? 0;
+        bytes += len;
+        final k = e['kind'] as int? ?? 0;
+        porKind[k] = (porKind[k] ?? 0) + 1;
+        final f = e['_filtroV983'] as String? ?? '?';
+        porFiltro[f] = (porFiltro[f] ?? 0) + 1;
+      }
+      broLog('[PERF-FETCH] ${allEvents.length} eventos, '
+          '${(bytes / 1024).toStringAsFixed(0)}KB, '
+          'kinds=$porKind, filtros=$porFiltro');
+    }
+    if (debugPerfLogForV983) {
+      broLog('[PERF-FASE] busca+dedupe=${swTotal.elapsedMilliseconds}ms '
+          '(${allEvents.length} eventos)');
+    }
     broLog('🔍 fetchOrderUpdatesForUser: ${allEvents.length} eventos (parallel relays v806)');
     
     // v406: CORREÇÃO DEFINITIVA — Acumular proof de TODOS os eventos por orderId
@@ -4283,10 +6320,8 @@ class NostrOrderService {
             // Customer re-publica o completed se existir localmente
             if (contentType == 'bro_republish_request') {
               if (orderId != null) {
-                _pendingRepublishRequests.add(orderId);
-                final reqAuthor = event['pubkey']?.toString();
-                if (reqAuthor != null) _pendingRepublishRequestAuthors[orderId] = reqAuthor; // v774
-                broLog('📩 fetchOrderUpdatesForUser: bro_republish_request recebido para ${orderId.substring(0, 8)}');
+                _receberPedidoDeRepublicacao(
+                    orderId, event['pubkey']?.toString(), createdAt);
               }
               continue;
             }
@@ -4395,7 +6430,7 @@ class NostrOrderService {
               'orderId': orderId,
               'status': newStatus,
               'eventKind': eventKind,
-              'providerId': content['providerId'] ?? event['pubkey'] ?? previousUpdate?['providerId'],
+              'providerId': _providerIdDoEvento(content, event) ?? previousUpdate?['providerId'],
               'proofImage': content['proofImage'] ?? previousUpdate?['proofImage'] ?? accum?['proofImage'],
               'proofImage_nip44': content['proofImage_nip44'] ?? previousUpdate?['proofImage_nip44'] ?? accum?['proofImage_nip44'],
               'encryption': content['encryption'] ?? previousUpdate?['encryption'] ?? accum?['encryption'],
@@ -4404,6 +6439,14 @@ class NostrOrderService {
               // complete visível (buraco irmão do #p vazio).
               'providerInvoice': content['providerInvoice'] ?? previousUpdate?['providerInvoice'],
               'eventAuthorPubkey': event['pubkey'] as String? ?? previousUpdate?['eventAuthorPubkey'] as String? ?? accum?['eventAuthorPubkey'] as String?,
+              // v999: autor DA PROVA (o v718 já faz isso no
+              // _fetchAllOrderStatusUpdates). O acumulador cola o comprovante
+              // do canônico no update mais novo — que pode ser o 'completed'
+              // de um PERDEDOR — e sem este campo o sync via "prova" do
+
+              'proofAuthorPubkey': (content['proofImage'] != null || content['proofImage_nip44'] != null)
+                  ? event['pubkey'] as String?
+                  : (previousUpdate?['proofAuthorPubkey'] as String? ?? accum?['eventAuthorPubkey'] as String?),
               'created_at': createdAt,
             };
           } catch (e) {
@@ -4462,15 +6505,24 @@ class NostrOrderService {
                 final billCodeNip44 = content['billCode_nip44'] as String?;
                 if (billCodeNip44 != null && billCodeNip44.isNotEmpty) {
                   final existing = updates[eventOrderId];
+                  final sender = event['pubkey'] as String?;
                   if (existing != null) {
+                    // v1010 (D3): guarda por remetente — o último a chegar não
+                    // apaga o candidato do comprador.
+                    final atualizado = registrarCandidatoDeCodigo(
+                        existing, billCodeNip44, sender);
+                    existing['billCodeCandidates'] = atualizado['billCodeCandidates'];
                     existing['billCode_nip44'] = billCodeNip44;
-                    existing['billCode_senderPubkey'] = event['pubkey'] as String?;
+                    existing['billCode_senderPubkey'] = sender;
                   } else {
                     updates[eventOrderId] = {
                       'orderId': eventOrderId,
                       'status': null,
                       'billCode_nip44': billCodeNip44,
-                      'billCode_senderPubkey': event['pubkey'] as String?,
+                      'billCode_senderPubkey': sender,
+                      'billCodeCandidates': {
+                        (sender ?? '').toLowerCase(): billCodeNip44,
+                      },
                       'created_at': createdAt,
                     };
                   }
@@ -4494,6 +6546,7 @@ class NostrOrderService {
               // Preserve billCode_nip44 from previous update or bro_billcode_encrypted event
               final previousBillCode = existingUpdate?['billCode_nip44'] as String?;
               final previousSenderPubkey = existingUpdate?['billCode_senderPubkey'] as String?;
+              final previousCandidates = existingUpdate?['billCodeCandidates'];
               
               updates[eventOrderId] = {
                 'orderId': eventOrderId,
@@ -4501,6 +6554,7 @@ class NostrOrderService {
                 'created_at': createdAt,
                 if (previousBillCode != null) 'billCode_nip44': previousBillCode,
                 if (previousSenderPubkey != null) 'billCode_senderPubkey': previousSenderPubkey,
+                if (previousCandidates != null) 'billCodeCandidates': previousCandidates,
               };
             } catch (_) {}
           }
@@ -5126,12 +7180,9 @@ class NostrOrderService {
   /// um relay malicioso podia injetar eventos forjados (prova/evidência/chat/
   /// resolução falsos) e induzir o admin a decidir errado numa mediação.
   bool _isEventSignatureValid(Map<String, dynamic> eventData) {
-    try {
-      Event.fromJson(eventData, verify: true);
-      return true;
-    } catch (_) {
-      return false;
-    }
+    // v983 [P1]: via cache — id recalculado a cada chamada, Schnorr só na
+    // primeira vez que este par id+sig aparece.
+    return EventSignatureCache.instance.verify(eventData);
   }
 
   /// Busca TODAS as resoluções de disputas do Nostr
@@ -5141,6 +7192,12 @@ class NostrOrderService {
   /// CORREÇÃO build 218: Necessário porque após resolução, o evento original de disputa
   /// pode não ser mais retornado pelo relay, fazendo a aba "Resolvidas" ficar vazia.
   /// Buscando resoluções diretamente, podemos reconstruir a lista de disputas resolvidas.
+  /// v980: `true` quando a ultima busca de resolucoes teve pelo menos um
+  /// relay respondendo. Lista vazia com relays OK = "nada resolvido";
+  /// lista vazia com todos falhando = "nao sabemos".
+  bool _lastResolutionFetchHadRelays = false;
+  bool get lastResolutionFetchHadRelays => _lastResolutionFetchHadRelays;
+
   Future<List<Map<String, dynamic>>> fetchAllDisputeResolutions() async {
     final allResolutions = <Map<String, dynamic>>[];
     final seenOrderIds = <String>{};
@@ -5149,6 +7206,14 @@ class NostrOrderService {
       _relays.map((relay) async {
         try {
           final channel = WebSocketChannel.connect(Uri.parse(relay));
+          // v937: `WebSocketChannel.connect` NÃO lança de forma síncrona — a
+          // falha de socket chega como erro ASSÍNCRONO no stream. Sem este
+          // `ready` aguardado, um relay morto gerava "Unhandled Exception:
+          // WebSocketException" no logcat e o `catch` abaixo nunca via o erro
+          // (o Future.wait estourava e a lista voltava vazia). Mesmo bug que
+          // o v858 corrigiu em fetchProofForOrder, mas este caminho ficou de
+          // fora — e é justamente o que alimenta o painel do admin.
+          await channel.ready.timeout(const Duration(seconds: 8));
           final subId = 'allres_${DateTime.now().millisecondsSinceEpoch % 100000}';
           final subId2 = 'allresA_${DateTime.now().millisecondsSinceEpoch % 100000}';
           final events = <Map<String, dynamic>>[];
@@ -5178,10 +7243,15 @@ class NostrOrderService {
               if (!_isEventSignatureValid(ev)) continue; // v662: rejeitar forjado
               events.add(ev);
             }
-            if (data is List && data[0] == 'EOSE') {
-              eoseCount++;
-              if (eoseCount >= 2) break;
-            }
+        if (data is List && data[0] == 'EOSE') {
+          // v937: o incremento e OBRIGATORIO. Sem ele o break nunca dispara
+          // e o laco so sai pelo timeout de 10s ? a busca de resolucoes
+          // levava 10s em vez de ~36ms e o painel do admin (limite 10s)
+          // recebia lista vazia. Regressao introduzida no v936 ao remover
+          // os contadores de diagnostico.
+          eoseCount++;
+          if (eoseCount >= 2) break;
+        }
           }
           
           channel.sink.add(jsonEncode(['CLOSE', subId]));
@@ -5194,6 +7264,9 @@ class NostrOrderService {
       }),
     );
     
+    // v980: algum relay respondeu? (lista vazia com relays OK != falha)
+    _lastResolutionFetchHadRelays = results.any((r) => r.isNotEmpty);
+
     // Deduplicar por orderId, mantendo o mais recente
     final bestByOrderId = <String, Map<String, dynamic>>{};
     
@@ -5561,10 +7634,30 @@ class NostrOrderService {
     required String notes,
     String? userPubkey,
     String? providerId,
+    bool semCulpado = false,
   }) async {
     try {
+      // v975 [DINHEIRO]: so decisao de verdade. 'cancelled' e marca
+      // automatica (backfill/30 dias), nao decisao do admin ? publicar
+      // isso decidiria dinheiro que ninguem decidiu.
+      if (resolution != 'resolved_user' &&
+          resolution != 'resolved_provider') {
+        broLog('publishDisputeResolution RECUSADO: resolution="$resolution" '
+            'nao e decisao de admin (orderId='
+            '${orderId.length >= 8 ? orderId.substring(0, 8) : orderId})');
+        return false;
+      }
       final keychain = Keychain(privateKey);
       broLog('📤 publishDisputeResolution START: orderId=$orderId resolution=$resolution adminPubkey=${keychain.public.substring(0, 8)}');
+
+      // v993: "sem culpado" so existe no cancelamento (a favor do usuario).
+      final semCulpadoValido = semCulpado && resolution == 'resolved_user';
+      final loserPubkey = perdedorDaResolucao(
+        resolution: resolution,
+        userPubkey: userPubkey,
+        providerId: providerId,
+        semCulpado: semCulpadoValido,
+      );
 
       final content = jsonEncode({
         'type': 'bro_dispute_resolution',
@@ -5577,8 +7670,11 @@ class NostrOrderService {
         'providerId': providerId,
         'resolvedAt': DateTime.now().toIso8601String(),
         // v247: Marcar quem perdeu a disputa para tracking de reincidentes
-        'loserPubkey': resolution == 'resolved_user' ? providerId : userPubkey,
-        'loserRole': resolution == 'resolved_user' ? 'provider' : 'user',
+        'loserPubkey': loserPubkey,
+        'loserRole': loserPubkey == null
+            ? null
+            : (resolution == 'resolved_user' ? 'provider' : 'user'),
+        if (semCulpadoValido) 'semCulpado': true,
       });
       
       final tags = [
@@ -5596,7 +7692,6 @@ class NostrOrderService {
       }
       
       // v247: Tag do perdedor para busca de reincidentes
-      final loserPubkey = resolution == 'resolved_user' ? providerId : userPubkey;
       if (loserPubkey != null && loserPubkey.isNotEmpty) {
         tags.add(['t', 'bro-dispute-loser-$loserPubkey']);
       }
@@ -5627,7 +7722,25 @@ class NostrOrderService {
           'userPubkey': userPubkey,
           'providerId': providerId,
           'resolvedAt': DateTime.now().toIso8601String(),
+          // v935 [REVERTIDO da v893]: o status publicado volta a ser
+          // 'cancelled' (usuario ganhou) / 'completed' (provedor ganhou).
+          //
+          // A v893 publicava 'disputed' nos DOIS desfechos para corrigir um
+          // problema de ROTULO ("CANCELLED" no historico do provedor). Mas
+          // isso quebrou dinheiro:
+          //   - 'completed' era o gatilho do pagamento automatico ao provedor
+          //     vencedor (order_provider.dart:6445 -> disputePaymentPending).
+          //     Publicando 'disputed', o gatilho sumia.
+          //   - o sync local converte resolved_provider -> 'completed' e
+          //     resolved_user -> 'cancelled' (order_provider.dart:6443-6446).
+          //     Publicar 'disputed' criava divergencia entre o relay e o app,
+          //     a mesma classe do loop zumbi v810-v812.
+          //
+          // O rotulo correto ("Resolvida por mediacao") vem dos DADOS da
+          // resolucao na tela (resolutionOutcome), nao do status publicado.
           'status': resolution == 'resolved_user' ? 'cancelled' : 'completed',
+          'resolutionOutcome': resolution,
+          if (semCulpadoValido) 'semCulpado': true,
         });
         
         final auditTags = [
@@ -5665,6 +7778,43 @@ class NostrOrderService {
       broLog('❌ publishDisputeResolution EXCEPTION: $e');
       return false;
     }
+  }
+
+  /// v993: quem a resolucao marca como perdedor. "Sem culpado" (so existe a
+  /// favor do usuario) nao marca ninguem.
+  static String? perdedorDaResolucao({
+    required String resolution,
+    String? userPubkey,
+    String? providerId,
+    bool semCulpado = false,
+  }) {
+    if (resolution == 'resolved_user') return semCulpado ? null : providerId;
+    if (resolution == 'resolved_provider') return userPubkey;
+    return null;
+  }
+
+  /// v993: papel de [pubkey] na derrota ('provider'/'user'), ou null se a
+  /// resolucao nao conta contra ele. So vale decisao assinada pela admin
+  /// (regra v856) e "sem culpado" nao conta.
+  static String? papelNaDerrota({
+    required Map<String, dynamic> content,
+    required String pubkey,
+    required String autor,
+    required String adminPubkey,
+  }) {
+    if (adminPubkey.isEmpty || autor != adminPubkey) return null;
+    if (content['semCulpado'] == true) return null;
+    if (content['loserPubkey'] == pubkey) {
+      return content['loserRole'] as String? ?? 'unknown';
+    }
+    final resolution = content['resolution'];
+    if (resolution == 'resolved_user' && content['providerId'] == pubkey) {
+      return 'provider';
+    }
+    if (resolution == 'resolved_provider' && content['userPubkey'] == pubkey) {
+      return 'user';
+    }
+    return null;
   }
 
   /// v247: Busca quantas disputas um pubkey perdeu (como user ou provider)
@@ -5705,28 +7855,16 @@ class NostrOrderService {
               
               final orderId = content['orderId'] as String? ?? '';
               if (seenOrderIds.contains(orderId)) continue;
-              
-              // Verificar se este pubkey perdeu
+
               final resolution = content['resolution'] as String? ?? '';
-              final loserPubkey = content['loserPubkey'] as String?;
-              final userPubkey = content['userPubkey'] as String? ?? '';
-              final providerId = content['providerId'] as String? ?? '';
-              
-              bool isLoser = false;
-              String loserRole = '';
-              
-              if (loserPubkey == pubkey) {
-                isLoser = true;
-                loserRole = content['loserRole'] ?? 'unknown';
-              } else if (resolution == 'resolved_user' && providerId == pubkey) {
-                isLoser = true;
-                loserRole = 'provider';
-              } else if (resolution == 'resolved_provider' && userPubkey == pubkey) {
-                isLoser = true;
-                loserRole = 'user';
-              }
-              
-              if (isLoser) {
+              final loserRole = papelNaDerrota(
+                content: Map<String, dynamic>.from(content as Map),
+                pubkey: pubkey,
+                autor: event['pubkey'] as String? ?? '',
+                adminPubkey: AppConfig.adminPubkey,
+              );
+
+              if (loserRole != null) {
                 seenOrderIds.add(orderId);
                 losses.add({
                   'orderId': orderId,
@@ -5858,6 +7996,17 @@ class NostrOrderService {
     }
   }
 
+  /// v1003: o conteúdo é uma resolução de disputa? Só decide o LOG da
+  /// rejeição por pubkey em [fetchDisputeResolution], nunca a rejeição.
+  static bool _conteudoEhResolucao(Object? content) {
+    try {
+      final m = jsonDecode(content as String);
+      return m is Map && m['type'] == 'bro_dispute_resolution';
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Busca resolução de disputa para uma ordem específica (kind 1, tag bro-resolucao)
   /// Retorna o mapa de resolução ou null se não encontrada
   Future<Map<String, dynamic>?> fetchDisputeResolution(String orderId) async {
@@ -5888,6 +8037,9 @@ class NostrOrderService {
       for (final relay in _relays.take(3)) {
         try {
           final channel = WebSocketChannel.connect(Uri.parse(relay));
+          // v937: sem o `ready` aguardado a falha de socket vira erro
+          // assíncrono não tratado e escapa do try/catch abaixo.
+          await channel.ready.timeout(const Duration(seconds: 8));
           final subId = 'res_${orderId.substring(0, 8)}_${DateTime.now().millisecondsSinceEpoch % 10000}';
           
           channel.sink.add(jsonEncode(['REQ', subId, filter]));
@@ -5917,7 +8069,14 @@ class NostrOrderService {
                     continue;
                   }
                   if (eventPubkey != AppConfig.adminPubkey) {
-                    broLog('⚠️ REJEITADO resolução de não-admin: ${eventPubkey?.substring(0, 8) ?? '?'} (ordem ${orderId.substring(0, 8)})');
+                    // v1003: o filtro (#r = ordem) também traz a abertura da
+                    // disputa, as evidências e o chat. O log antigo fazia a
+                    // ABERTURA da disputa parecer uma resolução assinada pela
+
+                    // A rejeição continua valendo para QUALQUER evento.
+                    if (_conteudoEhResolucao(eventData['content'])) {
+                      broLog('⚠️ REJEITADO resolução de não-admin: ${eventPubkey?.substring(0, 8) ?? '?'} (ordem ${orderId.substring(0, 8)})');
+                    }
                     continue;
                   }
                   final contentMap = jsonDecode(eventData['content'] as String) as Map<String, dynamic>;
@@ -5970,6 +8129,9 @@ class NostrOrderService {
       for (final relay in allRelays) {
         try {
           final channel = WebSocketChannel.connect(Uri.parse(relay));
+          // v937: sem o `ready` aguardado a falha de socket vira erro
+          // assíncrono não tratado e escapa do try/catch abaixo.
+          await channel.ready.timeout(const Duration(seconds: 8));
           final subId = 'medord_${orderId.substring(0, 8)}_${DateTime.now().millisecondsSinceEpoch % 10000}';
           
           channel.sink.add(jsonEncode(['REQ', subId, filter]));
@@ -6029,6 +8191,9 @@ class NostrOrderService {
       for (final relay in _relays.take(3)) {
         try {
           final channel = WebSocketChannel.connect(Uri.parse(relay));
+          // v937: sem o `ready` aguardado a falha de socket vira erro
+          // assíncrono não tratado e escapa do try/catch abaixo.
+          await channel.ready.timeout(const Duration(seconds: 8));
           final subId = 'med_${pubkey.substring(0, 8)}_${DateTime.now().millisecondsSinceEpoch % 10000}';
           
           channel.sink.add(jsonEncode(['REQ', subId, filter]));
@@ -6243,6 +8408,9 @@ class NostrOrderService {
       for (final relay in allRelays) {
         try {
           final channel = WebSocketChannel.connect(Uri.parse(relay));
+          // v937: idem — sem o `ready` aguardado a falha de socket vira
+          // erro assíncrono não tratado e escapa do try/catch.
+          await channel.ready.timeout(const Duration(seconds: 8));
           final subId = 'evid_${orderId.substring(0, 8)}_${DateTime.now().millisecondsSinceEpoch % 10000}';
           
           channel.sink.add(jsonEncode(['REQ', subId, {
@@ -6606,10 +8774,88 @@ class NostrOrderService {
                   result['providerPubkey'] = eventProviderId;
                 }
                 
-                // v236: Extrair E2E ID do PIX se disponível
-                final e2eId = content['e2eId'] as String?;
+                // v943: E2E ID do PIX — agora cifrado NIP-44.
+                //
+                // Ordem de tentativa:
+                //   1. `e2eId` em claro (builds antigas e fail-open)
+                //   2. `e2eId_nip44` (cifrado para o comprador)
+                //   3. `e2eId_admin_nip44` (cifrado para o admin)
+                //
+                // O marcador '[encrypted:nip44v2]' NUNCA vira valor de E2E.
+                String? e2eId;
+                final e2eIdPlain = content['e2eId'] as String?;
+                if (e2eIdPlain != null &&
+                    e2eIdPlain.isNotEmpty &&
+                    !e2eIdPlain.startsWith('[encrypted:')) {
+                  e2eId = e2eIdPlain;
+                }
+                if (e2eId == null && privateKey != null) {
+                  final senderPubkey = eventData['pubkey'] as String?;
+                  if (senderPubkey != null && senderPubkey.isNotEmpty) {
+                    for (final field in const [
+                      'e2eId_nip44',
+                      'e2eId_admin_nip44',
+                    ]) {
+                      final enc = content[field] as String?;
+                      if (enc == null || enc.isEmpty) continue;
+                      try {
+                        final dec = _nip44.decryptBetween(
+                          enc,
+                          privateKey,
+                          senderPubkey,
+                        );
+                        if (dec.isNotEmpty) {
+                          e2eId = dec;
+                          break;
+                        }
+                      } catch (_) {
+                        // Não é para mim (ex.: cópia do admin lida pelo
+                        // comprador). Tentar o próximo campo.
+                      }
+                    }
+                  }
+                }
                 if (e2eId != null && e2eId.isNotEmpty) {
                   result['e2eId'] = e2eId;
+                }
+
+                // v890b: código informado pelo provedor que não é E2E do BCB.
+                // Fica em campo próprio para o comprador ver sem que a
+                // mediação o trate como E2E inválido.
+                // v943: mesmo tratamento do e2eId — claro (builds antigas)
+                // ou cifrado NIP-44 para comprador/admin.
+                String? confirmationCode;
+                final codePlain = content['confirmationCode'] as String?;
+                if (codePlain != null &&
+                    codePlain.isNotEmpty &&
+                    !codePlain.startsWith('[encrypted:')) {
+                  confirmationCode = codePlain;
+                }
+                if (confirmationCode == null && privateKey != null) {
+                  final senderPubkey = eventData['pubkey'] as String?;
+                  if (senderPubkey != null && senderPubkey.isNotEmpty) {
+                    for (final field in const [
+                      'confirmationCode_nip44',
+                      'confirmationCode_admin_nip44',
+                    ]) {
+                      final enc = content[field] as String?;
+                      if (enc == null || enc.isEmpty) continue;
+                      try {
+                        final dec = _nip44.decryptBetween(
+                          enc,
+                          privateKey,
+                          senderPubkey,
+                        );
+                        if (dec.isNotEmpty) {
+                          confirmationCode = dec;
+                          break;
+                        }
+                      } catch (_) {}
+                    }
+                  }
+                }
+                if (confirmationCode != null && confirmationCode.isNotEmpty) {
+                  result['confirmationCode'] = confirmationCode;
                 }
                 
                 // Verificar proofImage
@@ -6716,10 +8962,12 @@ class NostrOrderService {
                 }
               } catch (_) {}
             }
-            if (data is List && data[0] == 'EOSE') {
-              eoseCount++;
-              if (eoseCount >= filters.length) break;
-            }
+        if (data is List && data[0] == 'EOSE') {
+          // v937: idem ? sem o incremento o break nunca dispara e o
+          // comprovante espera 10s POR RELAY (7 relays = 70s+).
+          eoseCount++;
+          if (eoseCount >= filters.length) break;
+        }
           }
           
           for (int i = 0; i < filters.length; i++) {

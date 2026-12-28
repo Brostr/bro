@@ -2,6 +2,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../models/collateral_tier.dart';
+import 'secure_storage_factory.dart';
 
 /// Modelo de garantia local
 class LocalCollateral {
@@ -97,7 +99,7 @@ class LocalCollateral {
 class LocalCollateralService {
   static const String _collateralKeyBase = 'local_collateral';
   static const String _legacyCollateralKey = 'local_collateral'; // Chave antiga (sem pubkey)
-  static final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  static final FlutterSecureStorage _storage = SecureStorageFactory.create();
   
   // Cache em memória para garantir consistência POR USUÁRIO
   static LocalCollateral? _cachedCollateral;
@@ -329,6 +331,17 @@ class LocalCollateralService {
   int getAvailableBalance(LocalCollateral collateral, int walletBalanceSats) {
     final available = walletBalanceSats - collateral.lockedSats;
     return available > 0 ? available : 0;
+  }
+
+  /// v999: garantia do tier escolhido em sats na cotação de hoje. A garantia é
+  /// em reais; `lockedSats` guarda os sats do dia em que o tier foi ativado e
+  /// fica defasado quando o bitcoin se move. Sem cotação, vale o valor salvo.
+  static int garantiaEmSatsHoje(LocalCollateral? collateral, double? precoBrl) {
+    if (collateral == null) return 0;
+    if (precoBrl == null || precoBrl <= 0) return collateral.lockedSats;
+    final defs = CollateralTier.getAvailableTiers(precoBrl)
+        .where((t) => t.id == collateral.tierId);
+    return defs.isEmpty ? collateral.lockedSats : defs.first.requiredCollateralSats;
   }
 
   /// Verificar se pode sacar (remover garantia)

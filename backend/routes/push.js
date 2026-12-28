@@ -74,10 +74,10 @@ router.post('/register-token', registerLimiter, async (req, res) => {
   // v544: provider_enabled is optional; when omitted, existing flag is preserved
   const providerFlag = (typeof provider_enabled === 'boolean') ? provider_enabled : undefined;
 
-  // v576: app_build is optional integer (1..99999). Older clients won't send
-  // it; treat as outdated for nudge purposes.
+  // v576: app_build is optional integer (Android ~1000, iOS 2e9+). Older clients
+  // won't send it; treat as outdated for nudge purposes.
   let buildNum;
-  if (typeof app_build === 'number' && Number.isInteger(app_build) && app_build > 0 && app_build < 100000) {
+  if (typeof app_build === 'number' && Number.isInteger(app_build) && app_build > 0 && app_build < pushService.MAX_APP_BUILD) {
     buildNum = app_build;
   }
 
@@ -86,10 +86,8 @@ router.post('/register-token', registerLimiter, async (req, res) => {
   // v576: Fire-and-forget update nudge if registered build is below the
   // minimum recommended. Self-throttled to 1/24h inside maybeNudgeForUpdate
   // so we don't spam on the 1h token re-registration cycle.
-  // MIN_RECOMMENDED_BUILD is set to 575 — the first build that omits plaintext
-  // billCode from kind 30078 and uses NIP-44 only.
-  const MIN_RECOMMENDED_BUILD = 575;
-  pushService.maybeNudgeForUpdate(pubkey, MIN_RECOMMENDED_BUILD).catch((e) => {
+  // v996: mínimo por plataforma em pushService.buildDesatualizado.
+  pushService.maybeNudgeForUpdate(pubkey).catch((e) => {
     console.log(`[PUSH] maybeNudgeForUpdate error for ${pubkey.substring(0, 16)}...: ${e.message}`);
   });
 

@@ -16,13 +16,18 @@ import '../services/bitcoin_price_service.dart';
 import '../services/nostr_service.dart';
 import '../services/lnaddress_service.dart';
 import '../services/local_collateral_service.dart';
-import '../services/platform_fee_service.dart';
+import '../services/provider_payment_guard.dart';
+import '../services/wallet_order_receipts.dart';
+import '../services/legacy_fee_ledger.dart';
+import '../services/receipt_changes.dart';
+import '../services/wallet_history_filter.dart';
 import '../services/bitcoin_price_service.dart';
 import '../providers/locale_provider.dart';
 import '../config.dart';
 import '../l10n/app_localizations.dart';
 import '../services/brix_service.dart';
 import '../services/brix_relay_service.dart';
+import '../utils/ganho_bro.dart';
 import 'provider_order_detail_screen.dart';
 import 'user_order_detail_screen.dart';
 
@@ -55,22 +60,26 @@ bool isBrixSendDestination(String destination) {
       RegExp(r'^\+?\d[\d\s\-()]{7,}$').hasMatch(value);
 }
 
+/// v991: maior valor que cabe no saldo com as taxas BRIX por fora e ~1% de
+/// folga para a rede (igual ao MAX de Lightning).
 @visibleForTesting
-int maxBrixSendAmount(int availableSats) =>
-    availableSats < 0 ? 0 : availableSats;
-
-@visibleForTesting
-Map<String, int> brixManualAmounts({
-  required int totalSats,
-  required int networkFeeSats,
-}) {
-  final brixFeeSats = BrixRelayService.calculateBrixFee(totalSats);
-  return {
-    'totalSats': totalSats,
-    'brixFeeSats': brixFeeSats,
-    'networkFeeSats': networkFeeSats,
-    'receiverSats': totalSats - brixFeeSats - networkFeeSats,
-  };
+int maxBrixSendAmount(int availableSats) {
+  if (availableSats <= 0) return 0;
+  final folgaRede = (availableSats * 0.01).ceil();
+  int debito(int valor) => BrixRelayService.valoresDoEnvioBrix(
+      amountSats: valor, networkFeeSats: folgaRede)['totalDebitSats']!;
+  // v1008 [D7]: a reserva de rede da taxa é 4 sats (era 1).
+  final reservaDaTaxa = BrixRelayService.calculateBrixFee(availableSats) > 0
+      ? 4
+      : 0;
+  var valor = availableSats -
+      folgaRede -
+      BrixRelayService.calculateBrixFee(availableSats) -
+      reservaDaTaxa;
+  while (debito(valor + 1) <= availableSats) {
+    valor++;
+  }
+  return valor < 0 ? 0 : valor;
 }
 
 @visibleForTesting
@@ -99,6 +108,10 @@ class WalletScreen extends StatefulWidget {
 class _WalletScreenState extends State<WalletScreen> {
   Map<String, dynamic>? _balance;
   List<Map<String, dynamic>> _payments = [];
+  WalletOrderReceipts _receipts = WalletOrderReceipts();
+  final _historyRevision = ValueNotifier<int>(0);
+  late final ReceiptChanges _receiptChanges;
+  int _historyRequest = 0;
   List<Map<String, dynamic>> _pendingOutgoing = [];
   bool _isLoading = false;
   String? _error;
@@ -107,10 +120,17 @@ class _WalletScreenState extends State<WalletScreen> {
   String _displayCurrency = 'BRL';
   String _lastLanguageCode = 'pt';
   bool _showAllTransactions = false;
-  int _sdkPaymentsCount = 0; // v499: diagnostic
-  Set<String> _brixFeePaymentHashes = <String>{};
   Map<String, Map<String, dynamic>> _brixOutgoingFees =
       <String, Map<String, dynamic>>{};
+
+  /// v945: garantia do tier travada (modo Bro).
+  ///
+  /// O saldo disponivel desconta `committedSats + garantia`, mas o card
+  /// mostrava so `committedSats` como "em ordens". O usuario via um
+  /// disponivel menor sem entender de onde vinha a diferenca.
+  ///
+  /// Carregado em `_loadWalletInfo` (LocalCollateralService e async).
+  int _tierLockedSats = 0;
 
   /// Total sats queued for outgoing BRIX payments (not yet deducted from wallet).
   /// Excludes expired payments (they were never sent).
@@ -121,6 +141,8 @@ class _WalletScreenState extends State<WalletScreen> {
   @override
   void initState() {
     super.initState();
+    _receiptChanges = ReceiptChanges(context.read<OrderProvider>(),
+        context.read<BreezProvider>(), _refreshSettledRows);
     _loadWalletInfo();
     // Listen for queued payment completions
     BrixRelayService().onQueuedPaymentCompleted = (recipient, amount) {
@@ -157,6 +179,30 @@ class _WalletScreenState extends State<WalletScreen> {
     } catch (_) {}
   }
 
+  @override
+  void dispose() {
+    _receiptChanges.dispose();
+    _historyRevision.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refreshSettledRows() async {
+    final source = _receiptChanges;
+    if (!mounted || !source.current ||
+        !identical(context.read<OrderProvider>(), source.orders) ||
+        !identical(context.read<BreezProvider>(), source.wallet)) return;
+    try {
+      final request = ++_historyRequest;
+      final payments = await source.wallet.listPayments();
+      if (!source.current || !source.wallet.lastListPaymentsOk ||
+          request != _historyRequest || !mounted) return;
+      await _updateHistory(source.orders, source.wallet, source.owner,
+          payments, request);
+    } catch (_) {
+      // Uma falha de leitura não substitui o último extrato confirmado.
+    }
+  }
+
   Future<void> _loadWalletInfo() async {
     setState(() {
       _isLoading = true;
@@ -165,6 +211,8 @@ class _WalletScreenState extends State<WalletScreen> {
 
     try {
       final breezProvider = context.read<BreezProvider>();
+      final opTaxas = context.read<OrderProvider>();
+      final owner = opTaxas.currentUserPubkey;
 
       if (!breezProvider.isInitialized) {
         broLog('🔄 Inicializando Breez SDK...');
@@ -179,9 +227,18 @@ class _WalletScreenState extends State<WalletScreen> {
       await breezProvider.forceSyncWallet();
 
       final balance = await breezProvider.getBalance();
+      final request = ++_historyRequest;
       final payments = await breezProvider.listPayments();
-      _brixFeePaymentHashes =
-          await BrixRelayService.getSettledFeePaymentHashes();
+
+      // v945: garantia do tier (modo Bro). O card precisa dela para o
+      // disponivel bater com o que o usuario ve.
+      try {
+        final collateral = await LocalCollateralService().getCollateral();
+        _tierLockedSats = LocalCollateralService.garantiaEmSatsHoje(
+            collateral, BitcoinPriceService.lastKnownBrlPrice);
+      } catch (_) {
+        _tierLockedSats = 0;
+      }
       _brixOutgoingFees = await BrixRelayService.getSettledOutgoingFees();
 
       // v673: forense automático — registrar pagamentos GRANDES (>= 500 mil sats)
@@ -211,228 +268,10 @@ class _WalletScreenState extends State<WalletScreen> {
           await BitcoinPriceService.getBitcoinPriceIn(_displayCurrency);
       if (price != null) _btcPrice = price;
 
-      // NOTA: Ganhos como Bro são recebidos via Lightning (invoice pago pelo usuário)
-      // e já aparecem em payments como transações recebidas.
-      // NÃO misturar com ProviderBalanceProvider que é apenas TRACKING LOCAL.
-
-      // Coletar IDs de ordens pagas com saldo da carteira (para dedup)
-      Set<String> walletPaidOrderPrefixes = {};
-      try {
-        final opRef = context.read<OrderProvider>();
-        for (final o in opRef.orders) {
-          if (o.paymentHash != null && o.paymentHash!.startsWith('wallet_')) {
-            if (o.id.length >= 8)
-              walletPaidOrderPrefixes.add(o.id.substring(0, 8));
-          }
-        }
-      } catch (_) {}
-
-      // v625: removido loop de log por-pagamento (v497 diag) — construía 1 broLog
-      // por transação a cada refresh (236+ linhas), travando a main thread.
-      broLog('📋 Raw SDK payments count: ${payments.length}');
-
-      // Usar apenas pagamentos Lightning reais, FILTRANDO taxas internas da plataforma
-      List<Map<String, dynamic>> allPayments = payments.where((p) {
-        final description = p['description']?.toString() ?? '';
-        final isReceived = p['type'] == 'received' ||
-            p['direction'] == 'incoming' ||
-            p['type'] == 'Receive';
-
-        // v719: esconder consolidações/conversões INTERNAS da Spark — não são
-        // transações do usuário e não mexem no saldo. Apareciam como
-        // "Recebido +197.950.000 sats" fantasma (email de usuário 06/11).
-        if (p['internalConversion'] == true) return false;
-
-        // v704: a taxa da plataforma NÃO vira item separado na lista (feedback
-        // da Carol: polui o histórico, um item de taxa por ordem). Ela fica
-        // CONSOLIDADA no total e no detalhamento da transação da ordem —
-        // visível com transparência, mas sem linha extra (meio-termo entre o
-        // escondido de antes e o item separado da v703).
-        final paymentHash = p['paymentHash']?.toString() ?? '';
-        if (paymentHash.isNotEmpty) {
-          if (shouldHideFeePayment(
-            paymentHash: paymentHash,
-            platformFeeHashes: PlatformFeeService.feePaymentHashes,
-            brixFeeHashes: _brixFeePaymentHashes,
-          )) return false;
-          if (_brixOutgoingFees.values
-              .any((fee) => fee['feePaymentHash']?.toString() == paymentHash))
-            return false;
-          final opFee = context.read<OrderProvider>();
-          if (opFee.orders
-              .any((o) => o.metadata?['feePaymentHash'] == paymentHash))
-            return false;
-        }
-        final descLower = description.toLowerCase();
-        if (descLower.contains('platform fee') ||
-            descLower.contains('bro platform fee')) {
-          return false;
-        }
-
-        // OCULTAR: Lado RECEBIDO do auto-pagamento com saldo da carteira
-        // É uma transação interna — só queremos mostrar o lado "enviado" como depósito
-        if (isReceived && description == 'Bro Wallet Payment') {
-          return false;
-        }
-
-        // v555: OCULTAR "Bro Payment" recebido — é o invoice de depósito que o
-        // cliente cria na PRÓPRIA carteira em payment_screen para iniciar uma
-        // ordem (criada APÓS pagamento confirmado). O sats entram na carteira
-        // dele e ficam disponíveis para uso, mas não são "ganho como Bro" nem
-        // uma transação real do user — é apenas reserva interna. Quando a
-        // ordem for paga ao provedor, aparecerá uma saída separada.
-        // v677: MAS só esconder se o depósito VIROU ordem (consumado). Se o
-        // usuário saiu antes da confirmação e a ordem não foi criada (bug
-        // 22/out), o depósito DEVE aparecer — senão o dinheiro "some".
-        if (isReceived && description == 'Bro Payment') {
-          if (paymentHash.isNotEmpty) {
-            final opRef2 = context.read<OrderProvider>();
-            final consumed =
-                opRef2.orders.any((o) => o.paymentHash == paymentHash);
-            if (consumed) return false;
-          } else {
-            return false; // sem hash não dá pra saber — manter comportamento antigo
-          }
-        }
-
-        // OCULTAR: Auto-pagamentos Lightning de ordens pagas com saldo da carteira
-        // Evita duplicata entre synthetic wallet entry e outgoing auto-pay SDK tx
-        if (!isReceived && walletPaidOrderPrefixes.isNotEmpty) {
-          String? orderPrefix;
-          if (description.contains('Bro - Ordem ')) {
-            orderPrefix = description.split('Bro - Ordem ').last.trim();
-          } else if (description.contains('Bro - Pagamento de conta #')) {
-            orderPrefix = description.split('#').last.trim();
-          }
-          if (orderPrefix != null && orderPrefix.length >= 8) {
-            orderPrefix = orderPrefix.substring(0, 8);
-            if (walletPaidOrderPrefixes.contains(orderPrefix)) {
-              return false;
-            }
-          }
-        }
-
-        return true;
-      }).toList();
-
-      // REMOVIDO: Não mesclar com ProviderBalanceProvider (era tracking local, não saldo real)
-      // Isso evita confusão entre saldo real (Breez) e tracking local
-
-      // v257: Incluir pagamentos feitos com saldo da carteira (wallet payments)
-      // Esses pagamentos NÃO passam por Lightning, então o SDK não os registra.
-      // Identificamos pelo paymentHash começando com 'wallet_'
-      try {
-        final orderProvider = context.read<OrderProvider>();
-        final walletPaidOrders = orderProvider.orders
-            .where((o) =>
-                o.paymentHash != null &&
-                o.paymentHash!.startsWith('wallet_') &&
-                o.status != 'draft' &&
-                o.status != 'pending')
-            .toList();
-
-        // Verificar se já existe no allPayments (evitar duplicatas)
-        final existingHashes =
-            allPayments.map((p) => p['paymentHash']?.toString() ?? '').toSet();
-
-        for (final order in walletPaidOrders) {
-          if (existingHashes.contains(order.paymentHash)) continue;
-
-          final satsAmount = (order.btcAmount * 100000000).round();
-          final billLabel = order.billType == 'pix' ? 'PIX' : 'Boleto';
-
-          allPayments.add({
-            'id': order.paymentHash,
-            'paymentType': 'Send',
-            'type': 'sent',
-            'direction': 'outgoing',
-            'status': 'Complete',
-            'amount': satsAmount,
-            'amountSats': satsAmount,
-            'paymentHash': order.paymentHash,
-            'description': 'Pagamento $billLabel (saldo carteira)',
-            'timestamp': order.createdAt,
-            'createdAt': order.createdAt,
-            'isWalletPayment': true,
-          });
-          broLog(
-              '💰 Adicionado wallet payment ao histórico: ${order.id.substring(0, 8)} $satsAmount sats');
-        }
-      } catch (e) {
-        broLog('⚠️ Erro ao adicionar wallet payments: $e');
-      }
-
-      // v499: Merge locally persisted BRIX payments (SDK may not return old ones)
-      try {
-        final localBrix = await BrixRelayService.getLocalBrixPayments();
-        if (localBrix.isNotEmpty) {
-          final existingHashes = allPayments
-              .map((p) => p['paymentHash']?.toString() ?? '')
-              .where((h) => h.isNotEmpty)
-              .toSet();
-          int added = 0;
-          for (final bp in localBrix) {
-            final bpHash = bp['paymentHash']?.toString() ?? '';
-            if (bpHash.isNotEmpty && existingHashes.contains(bpHash)) {
-              final index = allPayments
-                  .indexWhere((p) => p['paymentHash']?.toString() == bpHash);
-              if (index != -1) {
-                allPayments[index] =
-                    mergeBrixWalletPayment(allPayments[index], bp);
-              }
-              continue;
-            }
-            // Also dedup by amount+timestamp (for entries without hash)
-            final bpAmount = bp['amountSats'] ?? 0;
-            final bpTs = bp['createdAt']?.toString() ?? '';
-            final isDup = allPayments.any((p) =>
-                (p['amountSats'] ?? p['amount']) == bpAmount &&
-                (p['createdAt']?.toString() ??
-                        p['timestamp']?.toString() ??
-                        '') ==
-                    bpTs &&
-                (p['description']?.toString() ?? '').contains('BRIX'));
-            if (isDup) continue;
-            allPayments.add(bp);
-            added++;
-          }
-          if (added > 0) {
-            broLog('📦 [BRIX] Merged $added local payments (SDK missing)');
-          }
-        }
-      } catch (e) {
-        broLog('⚠️ [BRIX] Error loading local: $e');
-      }
-
-      // Ordenar por data (mais recente primeiro)
-      allPayments.sort((a, b) {
-        final dateA = a['createdAt'] ?? a['timestamp'];
-        final dateB = b['createdAt'] ?? b['timestamp'];
-        if (dateA == null && dateB == null) return 0;
-        if (dateA == null) return 1;
-        if (dateB == null) return -1;
-        if (dateA is DateTime && dateB is DateTime) {
-          return dateB.compareTo(dateA);
-        }
-        return 0;
-      });
-
-      broLog('💰 Saldo: ${balance?['balance']} sats');
-      broLog(
-          '📜 Pagamentos: ${allPayments.length} (incluindo ganhos Bro) de ${payments.length} do SDK');
-      // v494: Log top 5 para diagnosticar pagamentos faltando
-      for (int i = 0; i < allPayments.length && i < 5; i++) {
-        final pp = allPayments[i];
-        broLog(
-            '   📋 #${i + 1}: ${pp['type']} ${pp['amountSats']} sats desc="${pp['description']}" status=${pp['status']}');
-      }
-
-      if (mounted) {
-        setState(() {
-          _balance = balance;
-          _payments = allPayments;
-          _sdkPaymentsCount = payments.length;
-        });
+      if (!mounted || owner != opTaxas.currentUserPubkey) return;
+      setState(() => _balance = balance);
+      if (request == _historyRequest) {
+        await _updateHistory(opTaxas, breezProvider, owner, payments, request);
       }
 
       // Load queued outgoing BRIX payments
@@ -453,6 +292,258 @@ class _WalletScreenState extends State<WalletScreen> {
       }
     }
   }
+
+  Future<void> _updateHistory(OrderProvider opTaxas, BreezProvider breezProvider,
+      String? owner, List<Map<String, dynamic>> payments, int request) async {
+    // NOTA: Ganhos como Bro são recebidos via Lightning (invoice pago pelo usuário)
+    // e já aparecem em payments como transações recebidas.
+    // NÃO misturar com ProviderBalanceProvider que é apenas TRACKING LOCAL.
+
+    // Coletar IDs de ordens pagas com saldo da carteira (para dedup)
+    Set<String> walletPaidOrderPrefixes = {};
+    try {
+      final opRef = context.read<OrderProvider>();
+      for (final o in opRef.orders) {
+        if (o.paymentHash != null && o.paymentHash!.startsWith('wallet_')) {
+          if (o.id.length >= 8)
+            walletPaidOrderPrefixes.add(o.id.substring(0, 8));
+        }
+      }
+    } catch (_) {}
+
+    // v625: removido loop de log por-pagamento (v497 diag) — construía 1 broLog
+    // por transação a cada refresh (236+ linhas), travando a main thread.
+    broLog('📋 Raw SDK payments count: ${payments.length}');
+
+    // v989: identificação das taxas montada UMA vez (antes era refeita para
+    // cada transação). As taxas BRIX de envio (liquidadas e pendentes)
+    // voltaram: a R4 passava só `brix_settled_fee_payment_hashes`, lista
+    // que nada grava, e a taxa BRIX aparecia como "Enviado" avulso.
+    final hashesDeTaxa = await carregarHashesDeTaxa(ordens: opTaxas.orders);
+    final links = await WalletOrderReceipts.savedLinks(owner, orders: opTaxas.orders);
+    final legacy = hashesDeTaxa.plataforma.isEmpty
+        ? LegacyFeeLedger.empty
+        : await LegacyFeeLedger.read(owner, opTaxas.orders);
+    List<Map<String, dynamic>> localBrix = const [];
+    try {
+      localBrix = await BrixRelayService.getLocalBrixPayments();
+    } catch (_) {}
+    if (!mounted || request != _historyRequest ||
+        opTaxas.currentUserPubkey != owner ||
+        !identical(opTaxas, context.read<OrderProvider>()) ||
+        !identical(breezProvider, context.read<BreezProvider>())) {
+      return;
+    }
+    // A taxa ainda precisa estar no extrato quando montamos o recibo.
+    final receipts = WalletOrderReceipts.build(
+      payments: payments,
+      orders: opTaxas.orders,
+      owner: owner,
+      attemptsFor: ProviderPaymentGuard.attemptHashesFor,
+      platformHashes: hashesDeTaxa.plataforma,
+      brixHashes: {
+        ...hashesDeTaxa.brix,
+        ..._brixOutgoingFees.keys,
+        for (final p in localBrix) p['paymentHash']?.toString() ?? '',
+      },
+      links: links,
+      legacy: legacy,
+    );
+
+    // v989: rastreio do que o histórico esconde (últimos 7 dias).
+    final seteDiasAtras = DateTime.now().subtract(const Duration(days: 7));
+    bool ocultar(Map<String, dynamic> p, String motivo) {
+      final ts = p['timestamp'];
+      if (ts is! DateTime || ts.isAfter(seteDiasAtras)) {
+        broLog('[WALLET-HIDE] $motivo ${p['direction']} '
+            '${p['amountSats'] ?? p['amount']} sats status=${p['status']} '
+            'ts=${ts is DateTime ? ts.toIso8601String() : ts} '
+            'hash=${p['paymentHash']}');
+      }
+      return false;
+    }
+
+    List<Map<String, dynamic>> allPayments = payments.where((p) {
+      final description = p['description']?.toString() ?? '';
+      final isReceived = p['type'] == 'received' ||
+          p['direction'] == 'incoming' ||
+          p['type'] == 'Receive';
+
+      // v719: esconder consolidações/conversões INTERNAS da Spark — não são
+      // transações do usuário e não mexem no saldo. Apareciam como
+      // "Recebido +197.950.000 sats" fantasma (email de usuário 06/11).
+      if (p['internalConversion'] == true) {
+        return ocultar(p, 'conversao-interna');
+      }
+
+      final paymentHash = p['paymentHash']?.toString() ?? '';
+      if (receipts.includesFee(p)) return false;
+      if (receipts.orderFor(p) != null) return true;
+      // BRIX tem sua própria contabilização. Nunca omitir uma saída de
+      // ordem só por descrição, semelhança de valor ou data.
+      if (hashesDeTaxa.brix.contains(paymentHash) ||
+          hashesDeTaxa.brix.contains(p['id']?.toString())) {
+        return ocultar(p, 'taxa-brix');
+      }
+
+      // OCULTAR: Lado RECEBIDO do auto-pagamento com saldo da carteira
+      // É uma transação interna — só queremos mostrar o lado "enviado" como depósito
+      if (isReceived && description == 'Bro Wallet Payment') {
+        return ocultar(p, 'bro-wallet-payment');
+      }
+
+      // v555: OCULTAR "Bro Payment" recebido — é o invoice de depósito que o
+      // cliente cria na PRÓPRIA carteira em payment_screen para iniciar uma
+      // ordem (criada APÓS pagamento confirmado). O sats entram na carteira
+      // dele e ficam disponíveis para uso, mas não são "ganho como Bro" nem
+      // uma transação real do user — é apenas reserva interna. Quando a
+      // ordem for paga ao provedor, aparecerá uma saída separada.
+      // v677: MAS só esconder se o depósito VIROU ordem (consumado). Se o
+      // usuário saiu antes da confirmação e a ordem não foi criada (bug
+      // 22/out), o depósito DEVE aparecer — senão o dinheiro "some".
+      if (isReceived && description == 'Bro Payment') {
+        if (paymentHash.isNotEmpty) {
+          final opRef2 = context.read<OrderProvider>();
+          final consumed =
+              opRef2.orders.any((o) => o.paymentHash == paymentHash);
+          if (consumed) return ocultar(p, 'deposito-da-ordem');
+        } else {
+          return ocultar(p, 'deposito-sem-hash');
+        }
+      }
+
+      // OCULTAR: Auto-pagamentos Lightning de ordens pagas com saldo da carteira
+      // Evita duplicata entre synthetic wallet entry e outgoing auto-pay SDK tx
+      if (!isReceived && walletPaidOrderPrefixes.isNotEmpty) {
+        String? orderPrefix;
+        if (description.contains('Bro - Ordem ')) {
+          orderPrefix = description.split('Bro - Ordem ').last.trim();
+        } else if (description.contains('Bro - Pagamento de conta #')) {
+          orderPrefix = description.split('#').last.trim();
+        }
+        if (orderPrefix != null && orderPrefix.length >= 8) {
+          orderPrefix = orderPrefix.substring(0, 8);
+          if (walletPaidOrderPrefixes.contains(orderPrefix)) {
+            return ocultar(p, 'ordem-paga-com-saldo');
+          }
+        }
+      }
+
+      return true;
+    }).toList();
+
+    // REMOVIDO: Não mesclar com ProviderBalanceProvider (era tracking local, não saldo real)
+    // Isso evita confusão entre saldo real (Breez) e tracking local
+
+    // v257: Incluir pagamentos feitos com saldo da carteira (wallet payments)
+    // Esses pagamentos NÃO passam por Lightning, então o SDK não os registra.
+    // Identificamos pelo paymentHash começando com 'wallet_'
+    try {
+      final orderProvider = context.read<OrderProvider>();
+      final walletPaidOrders = orderProvider.orders
+          .where((o) =>
+              o.paymentHash != null &&
+              o.paymentHash!.startsWith('wallet_') &&
+              o.status != 'draft' &&
+              o.status != 'pending')
+          .toList();
+
+      // Verificar se já existe no allPayments (evitar duplicatas)
+      final existingHashes =
+          allPayments.map((p) => p['paymentHash']?.toString() ?? '').toSet();
+
+      for (final order in walletPaidOrders) {
+        if (receipts.includesOrder(order.id) ||
+            existingHashes.contains(order.paymentHash)) {
+          continue;
+        }
+
+        final satsAmount = (order.btcAmount * 100000000).round();
+        final billLabel = order.billType == 'pix' ? 'PIX' : 'Boleto';
+
+        allPayments.add({
+          'id': order.paymentHash,
+          'paymentType': 'Send',
+          'type': 'sent',
+          'direction': 'outgoing',
+          'status': 'Complete',
+          'amount': satsAmount,
+          'amountSats': satsAmount,
+          'paymentHash': order.paymentHash,
+          'description': 'Pagamento $billLabel (saldo carteira)',
+          'timestamp': order.createdAt,
+          'createdAt': order.createdAt,
+          'isWalletPayment': true,
+        });
+        broLog(
+            '💰 Adicionado wallet payment ao histórico: ${order.id.substring(0, 8)} $satsAmount sats');
+      }
+    } catch (e) {
+      broLog('⚠️ Erro ao adicionar wallet payments: $e');
+    }
+
+    // v499: Merge locally persisted BRIX payments (SDK may not return old ones)
+    try {
+      if (localBrix.isNotEmpty) {
+        final existingHashes = allPayments
+            .map((p) => p['paymentHash']?.toString() ?? '')
+            .where((h) => h.isNotEmpty)
+            .toSet();
+        int added = 0;
+        for (final bp in localBrix) {
+          final bpHash = bp['paymentHash']?.toString() ?? '';
+          if (bpHash.isNotEmpty && existingHashes.contains(bpHash)) {
+            final index = allPayments
+                .indexWhere((p) => p['paymentHash']?.toString() == bpHash);
+            if (index != -1) {
+              allPayments[index] =
+                  mergeBrixWalletPayment(allPayments[index], bp);
+            }
+            continue;
+          }
+          // Also dedup by amount+timestamp (for entries without hash)
+          final bpAmount = bp['amountSats'] ?? 0;
+          final bpTs = bp['createdAt']?.toString() ?? '';
+          final isDup = allPayments.any((p) =>
+              (p['amountSats'] ?? p['amount']) == bpAmount &&
+              (p['createdAt']?.toString() ??
+                      p['timestamp']?.toString() ??
+                      '') ==
+                  bpTs &&
+              (p['description']?.toString() ?? '').contains('BRIX'));
+          if (isDup) continue;
+          allPayments.add(bp);
+          added++;
+        }
+        if (added > 0) {
+          broLog('📦 [BRIX] Merged $added local payments (SDK missing)');
+        }
+      }
+    } catch (e) {
+      broLog('⚠️ [BRIX] Error loading local: $e');
+    }
+
+    // Ordenar por data (mais recente primeiro)
+    allPayments.sort((a, b) {
+      final dateA = receipts.orderDate(a) ?? a['createdAt'] ?? a['timestamp'];
+      final dateB = receipts.orderDate(b) ?? b['createdAt'] ?? b['timestamp'];
+      if (dateA == null && dateB == null) return 0;
+      if (dateA == null) return 1;
+      if (dateB == null) return -1;
+      if (dateA is DateTime && dateB is DateTime) {
+        return dateB.compareTo(dateA);
+      }
+      return 0;
+    });
+
+    if (!mounted || request != _historyRequest) return;
+    setState(() {
+      _payments = allPayments;
+      _receipts = receipts;
+    });
+    _historyRevision.value++;
+  }
+
 
   Future<void> _showDiagnostics() async {
     final breezProvider = context.read<BreezProvider>();
@@ -731,17 +822,50 @@ class _WalletScreenState extends State<WalletScreen> {
     );
   }
 
+  /// v945: rotulo do valor travado, separando ordens de garantia.
+  ///
+  /// Casos:
+  ///   so ordens   -> "63 sats em ordens"
+  ///   so garantia -> "5.000 sats em garantia"
+  ///   ambos       -> "5.063 sats em ordens e garantia"
+  String _lockedLabel(BuildContext context, int orders, int tier) {
+    final l = AppLocalizations.of(context);
+    final total = orders + tier;
+
+    final fiat = _btcPrice > 0
+        ? ' (≈ $_fiatSymbol ${(total / 100000000 * _btcPrice).toStringAsFixed(2)})'
+        : '';
+    if (tier <= 0) {
+      return '${_formatSats(orders)} ${l.t('wallet_locked_in_orders')}$fiat';
+    }
+    if (orders <= 0) {
+      return '${_formatSats(tier)} ${l.t('wallet_locked_in_tier')}$fiat';
+    }
+    return '${_formatSats(total)} ${l.t('wallet_locked_in_orders_and_tier')}$fiat';
+  }
+
   Widget _buildBalanceCard() {
     final balanceSats =
         int.tryParse(_balance?['balance']?.toString() ?? '0') ?? 0;
     final hasError = _balance?['error'] != null;
 
-    // v257: Deduzir sats travados (wallet payments em andamento)
+    // v945: o card mostrava "X sats em ordens" usando SO o committedSats,
+    // mas o saldo disponivel desconta committedSats + garantia do tier.
+    // Resultado: o usuario via "63 sats em ordens" e um disponivel menor
+    // sem entender a diferenca (a garantia nao aparecia em lugar nenhum).
+    //
+    // Agora separamos as duas parcelas e rotulamos cada uma.
     final orderProvider = context.read<OrderProvider>();
     final lockedSats = orderProvider.committedSats;
-    final availableSats = (balanceSats - lockedSats).clamp(0, balanceSats);
-    final availableBtc = availableSats / 100000000;
-    final hasLocked = lockedSats > 0;
+    final tierLockedSats = _tierLockedSats;
+    final totalLockedSats = lockedSats + tierLockedSats;
+    final availableSats = (balanceSats - totalLockedSats).clamp(0, balanceSats);
+    // v957: o card mostra o saldo TOTAL (livre + travado), nao o livre.
+
+    // visivel no detalhamento abaixo ("X sats em ordens e garantia").
+    final totalSats = balanceSats;
+    final totalBtc = totalSats / 100000000;
+    final hasLocked = totalLockedSats > 0;
 
     return Container(
       width: double.infinity,
@@ -789,7 +913,7 @@ class _WalletScreenState extends State<WalletScreen> {
             )
           else ...[
             Text(
-              _formatSats(availableSats),
+              _formatSats(totalSats),
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 28,
@@ -798,7 +922,7 @@ class _WalletScreenState extends State<WalletScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              '≈ ${availableBtc.toStringAsFixed(8)} BTC',
+              '≈ ${totalBtc.toStringAsFixed(8)} BTC',
               style: const TextStyle(
                 color: Colors.white70,
                 fontSize: 13,
@@ -807,7 +931,7 @@ class _WalletScreenState extends State<WalletScreen> {
             if (_btcPrice > 0) ...[
               const SizedBox(height: 2),
               Text(
-                '≈ $_fiatSymbol ${(availableBtc * _btcPrice).toStringAsFixed(2)}',
+                '≈ $_fiatSymbol ${(totalBtc * _btcPrice).toStringAsFixed(2)}',
                 style: const TextStyle(
                   color: Colors.white70,
                   fontSize: 13,
@@ -828,8 +952,12 @@ class _WalletScreenState extends State<WalletScreen> {
                   children: [
                     const Icon(Icons.lock, color: Colors.white70, size: 14),
                     const SizedBox(width: 4),
+                    // v945: separar as parcelas. Antes mostrava so o
+                    // committedSats como "em ordens", mas o disponivel
+                    // descontava tambem a garantia do tier — o usuario via
+                    // um numero menor sem saber por que.
                     Text(
-                      '${_formatSats(lockedSats)} ${AppLocalizations.of(context).t('wallet_locked_in_orders')}',
+                      _lockedLabel(context, lockedSats, tierLockedSats),
                       style:
                           const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
@@ -959,7 +1087,8 @@ class _WalletScreenState extends State<WalletScreen> {
     // Get tier locked sats (if any)
     final collateralService = LocalCollateralService();
     final collateral = await collateralService.getCollateral();
-    final tierLockedSats = collateral?.lockedSats ?? 0;
+    final tierLockedSats = LocalCollateralService.garantiaEmSatsHoje(
+        collateral, BitcoinPriceService.lastKnownBrlPrice);
     final tierName = collateral?.tierName;
 
     // Total locked = orders + tier
@@ -1773,7 +1902,7 @@ class _WalletScreenState extends State<WalletScreen> {
                                       brixPreparedPayment = await breezProvider
                                           .prepareBrixManualPayment(
                                         destination: resolvedDest,
-                                        totalSats: amountSats,
+                                        amountSats: amountSats,
                                         comment: memoText.isNotEmpty
                                             ? memoText
                                             : null,
@@ -1818,6 +1947,19 @@ class _WalletScreenState extends State<WalletScreen> {
                                             prepared['error']?.toString() ??
                                                 'Não foi possível calcular as taxas');
                                       }
+                                      return;
+                                    }
+                                    final totalDebito =
+                                        (prepared['totalDebitSats'] as num?)
+                                                ?.toInt() ??
+                                            amountSats;
+                                    if (totalDebito > availableSats) {
+                                      setModalState(() {
+                                        isSending = false;
+                                        brixPreparedPayment = null;
+                                        errorMessage =
+                                            'Saldo insuficiente: o envio precisa de $totalDebito sats (valor + taxas). Disponível: $availableSats sats.';
+                                      });
                                       return;
                                     }
                                     // Envio direto: sem segunda confirmação.
@@ -2289,7 +2431,6 @@ class _WalletScreenState extends State<WalletScreen> {
     final fiat = bitcoinPrice != null && bitcoinPrice > 0
         ? ' ≈ $_fiatSymbol ${(brixFeeSats * bitcoinPrice / 100000000).toStringAsFixed(2)}'
         : '';
-    final approximateTotal = amountSats - brixFeeSats;
 
     return Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -2301,9 +2442,11 @@ class _WalletScreenState extends State<WalletScreen> {
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: Colors.orange.withOpacity(0.3)),
         ),
+        // A rede só é conhecida ao pagar (envio + entrega da taxa): fica explícita, sem número inventado.
         child: Text(
-          'Taxas: 0,5% ($brixFeeSats sat${brixFeeSats == 1 ? '' : 's'}$fiat) + taxa de rede\n'
-          'Débito total aproximado: $approximateTotal sats',
+          'Destinatário recebe: $amountSats sats\n'
+          'Taxa BRIX: $brixFeeSats sat${brixFeeSats == 1 ? '' : 's'} (0,5%)$fiat\n'
+          'Débito total: ${amountSats + brixFeeSats} sats + taxa de rede',
           style: const TextStyle(color: Colors.white70, fontSize: 12),
         ),
       ),
@@ -2973,7 +3116,7 @@ class _WalletScreenState extends State<WalletScreen> {
                                     brixPreparedPayment = await breezProvider
                                         .prepareBrixManualPayment(
                                       destination: invoice,
-                                      totalSats: amountSats,
+                                      amountSats: amountSats,
                                     );
                                     if (!context.mounted) return;
                                     setModalState(() {
@@ -3012,6 +3155,19 @@ class _WalletScreenState extends State<WalletScreen> {
                                               ?.toString() ??
                                           'Não foi possível calcular as taxas');
                                     }
+                                    return;
+                                  }
+                                  final totalDebito =
+                                      (prepared['totalDebitSats'] as num?)
+                                              ?.toInt() ??
+                                          amountSats;
+                                  if (totalDebito > availableSats) {
+                                    setModalState(() {
+                                      isSending = false;
+                                      brixPreparedPayment = null;
+                                      errorMessage =
+                                          'Saldo insuficiente: o envio precisa de $totalDebito sats (valor + taxas). Disponível: $availableSats sats.';
+                                    });
                                     return;
                                   }
                                   setModalState(() => isSending = true);
@@ -3830,11 +3986,6 @@ class _WalletScreenState extends State<WalletScreen> {
             fontWeight: FontWeight.bold,
           ),
         ),
-        // v499: Diagnostics - SDK payment count vs displayed
-        Text(
-          'SDK: $_sdkPaymentsCount | Exibidos: ${_payments.length}',
-          style: TextStyle(color: Colors.white.withOpacity(0.4), fontSize: 11),
-        ),
         const SizedBox(height: 12),
         if (_payments.isEmpty && _pendingOutgoing.isEmpty)
           Container(
@@ -4021,43 +4172,6 @@ class _WalletScreenState extends State<WalletScreen> {
     );
   }
 
-  /// v704: taxa da plataforma REAL paga pela ordem (em sats). Procura o
-  /// paymentHash da taxa (salvo na ordem, sobrevive à reinstalação via Nostr)
-  /// dentro do histórico do SDK; se não achar o pagamento, estima 2% do valor
-  /// base quando a taxa consta como paga. Retorna 0 quando não há taxa paga
-  /// identificável. Usado pra CONSOLIDAR a taxa no total da transação da
-  /// ordem e detalhar linha a linha no detalhe — sem item separado na lista.
-  int _platformFeeForOrder(String orderId, {int? baseSats}) {
-    try {
-      final op = context.read<OrderProvider>();
-      Order? order;
-      for (final o in op.orders) {
-        if (o.id == orderId ||
-            (orderId.length >= 8 && o.id.startsWith(orderId)) ||
-            (o.id.length >= 8 && orderId.startsWith(o.id.substring(0, 8)))) {
-          order = o;
-          break;
-        }
-      }
-      if (order == null) return 0;
-      final feeHash = order.metadata?['feePaymentHash']?.toString() ?? '';
-      if (feeHash.isNotEmpty) {
-        for (final p in _payments) {
-          if (p['paymentHash']?.toString() == feeHash) {
-            final a = p['amountSats'] ?? p['amount'] ?? 0;
-            return a is int ? a : (a as num).toInt();
-          }
-        }
-      }
-      if (PlatformFeeService.isFeePaid(order.id)) {
-        final base = baseSats ?? (order.btcAmount * 100000000).round();
-        final est = (base * AppConfig.platformFeePercent).round();
-        return est < 1 ? 1 : est;
-      }
-    } catch (_) {}
-    return 0;
-  }
-
   Widget _buildPaymentItem(Map<String, dynamic> payment) {
     final isReceived = payment['type'] == 'received' ||
         payment['direction'] == 'incoming' ||
@@ -4065,7 +4179,7 @@ class _WalletScreenState extends State<WalletScreen> {
     final isBroEarning = payment['isBroEarning'] == true;
     final amount = payment['amountSats'] ?? payment['amount'] ?? 0;
     final status = payment['status']?.toString() ?? '';
-    final date = payment['createdAt'] ?? payment['timestamp'];
+    final date = _receipts.orderDate(payment) ?? payment['createdAt'] ?? payment['timestamp'];
     final description = payment['description']?.toString() ?? '';
 
     // Obter OrderProvider para correlações
@@ -4076,7 +4190,9 @@ class _WalletScreenState extends State<WalletScreen> {
     // CORREÇÃO: Correlacionar por paymentHash (exato) em vez de heurística por valor
     // Cada ordem salva o paymentHash no momento do pagamento
     bool isBroOrderPayment = false;
-    String? correlatedOrderId;
+    final receipt = _receipts.receiptFor(payment);
+    final paidOrder = _receipts.orderFor(payment);
+    String? correlatedOrderId = paidOrder?.id;
 
     // v557: Early-detect — invoice com descrição 'Bro - Ordem XXXXXXXX' SÓ é
     // gerado pelo PROVEDOR ([provider_order_detail_screen.dart] e [main.dart]).
@@ -4091,7 +4207,7 @@ class _WalletScreenState extends State<WalletScreen> {
     }
 
     // 1. Correlação EXATA por paymentHash (mais confiável)
-    if (paymentHash.isNotEmpty) {
+    if (paidOrder == null && paymentHash.isNotEmpty) {
       for (final order in orderProvider.orders) {
         if (order.paymentHash == paymentHash) {
           if (order.providerId == currentPubkey &&
@@ -4270,7 +4386,7 @@ class _WalletScreenState extends State<WalletScreen> {
         );
         iconColor = Colors.amber;
         icon = Icons.lock;
-      } else if (isWalletPayment) {
+      } else if (isWalletPayment || paidOrder != null) {
         // v449: Unificado com bill payment — mesma label independente do método
         label = correlatedOrderId != null
             ? AppLocalizations.of(context).tp('wallet_bill_payment_order',
@@ -4309,12 +4425,10 @@ class _WalletScreenState extends State<WalletScreen> {
     final showBroStyle = isBroEarning || isBroOrderPayment;
     final showMarketplaceStyle = isMarketplace;
 
-    // v704: CONSOLIDADO — saída de ordem mostra o TOTAL real da operação
-    // (pagamento + taxa de rede + taxa da plataforma), com o detalhamento por
-    // linha no detalhe da transação. Nem item separado na lista (polui), nem
-    // escondida (parecia taxa oculta — email do usuário 05/11).
     int displayAmount = (amount is int) ? amount : (amount as num).toInt();
-    if (!isReceived) {
+    if (receipt != null) {
+      displayAmount = receipt.total;
+    } else if (!isReceived) {
       final netFeeRaw = payment['fees'];
       final netFee = netFeeRaw is int
           ? netFeeRaw
@@ -4324,17 +4438,10 @@ class _WalletScreenState extends State<WalletScreen> {
       if (brixOutgoingFee != null) {
         displayAmount += (brixOutgoingFee['feeSats'] as num?)?.toInt() ?? 0;
       }
-      if (correlatedOrderId != null) {
-        displayAmount += _platformFeeForOrder(correlatedOrderId!,
-            baseSats: displayAmount - netFee);
-      }
     }
-    // Ganho como Bro: incluir taxa de 3% do provedor no valor exibido
-    if (isBroEarning || isBroOrderPayment) {
-      final providerFeeRaw =
-          (displayAmount * AppConfig.providerFeePercent).round();
-      displayAmount = displayAmount + (providerFeeRaw < 1 ? 1 : providerFeeRaw);
-    }
+    // v1000: Ganho como Bro mostra o que CHEGOU. A invoice do provedor já é
+    // conta + 3%; somar os 3% de novo aqui (v400) inflava o histórico
+    // (93 sats recebidos apareciam como +96).
 
     return GestureDetector(
       onTap: () => _showTransactionDetails(payment),
@@ -4449,13 +4556,38 @@ class _WalletScreenState extends State<WalletScreen> {
   }
 
   void _showTransactionDetails(Map<String, dynamic> payment) {
+    final owner = context.read<OrderProvider>().currentUserPubkey;
+    final id = _receipts.orderFor(payment)?.id;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1A1A1A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) => ListenableBuilder(
+        listenable: _historyRevision,
+        builder: (context, _) {
+          if (!mounted || owner != context.read<OrderProvider>().currentUserPubkey) {
+            return const SizedBox.shrink();
+          }
+          final latest = id == null ? payment : _payments.firstWhere(
+              (row) => _receipts.orderFor(row)?.id == id,
+              orElse: () => payment);
+          return _transactionSheet(context, latest);
+        },
+      ),
+    );
+  }
+
+  Widget _transactionSheet(BuildContext context, Map<String, dynamic> payment) {
     final isReceived = payment['type'] == 'received' ||
         payment['direction'] == 'incoming' ||
         payment['type'] == 'Receive';
     final isBroEarning = payment['isBroEarning'] == true;
     final amount = payment['amountSats'] ?? payment['amount'] ?? 0;
     final status = payment['status']?.toString() ?? '';
-    final date = payment['createdAt'] ?? payment['timestamp'];
+    final date = _receipts.orderDate(payment) ?? payment['createdAt'] ?? payment['timestamp'];
     final description = payment['description']?.toString() ?? '';
     final paymentHash = payment['paymentHash']?.toString() ?? '';
     final paymentId = payment['id']?.toString() ?? '';
@@ -4479,8 +4611,10 @@ class _WalletScreenState extends State<WalletScreen> {
     // Correlacionar com ordem se possível
     final orderProvider = context.read<OrderProvider>();
     final currentPubkey = orderProvider.currentUserPubkey;
-    String? correlatedOrderId;
-    Order? correlatedOrder;
+    final receipt = _receipts.receiptFor(payment);
+    final paidOrder = _receipts.orderFor(payment);
+    String? correlatedOrderId = paidOrder?.id;
+    Order? correlatedOrder = paidOrder;
 
     // Verificar se é depósito para uma ordem que eu criei
     if (isReceived &&
@@ -4554,27 +4688,6 @@ class _WalletScreenState extends State<WalletScreen> {
           } catch (_) {}
         }
       }
-
-      // Tentar correlação por valor/data com ordens que eu criei
-      if (correlatedOrder == null) {
-        final myOrders = orderProvider.myCreatedOrders;
-        final paymentDate = date is DateTime ? date : DateTime.now();
-
-        for (final order in myOrders) {
-          final totalSats = (order.total / order.btcPrice * 100000000).round();
-          final tolerance = (totalSats * 0.05).round();
-
-          if ((amount - totalSats).abs() <= tolerance) {
-            final orderDate = order.createdAt;
-            final diff = paymentDate.difference(orderDate).abs();
-            if (diff.inHours <= 24) {
-              correlatedOrderId = order.id;
-              correlatedOrder = order;
-              break;
-            }
-          }
-        }
-      }
     }
 
     // Determinar tipo para exibição
@@ -4619,37 +4732,22 @@ class _WalletScreenState extends State<WalletScreen> {
       typeIcon = Icons.arrow_upward;
     }
 
-    // v704: mesmo critério da lista — total consolidado = pagamento + taxa de
-    // rede + taxa da plataforma. O detalhamento linha a linha fica na seção
-    // de taxas logo abaixo (transparência sem poluir o histórico).
     int detailAmount = (amount is int) ? amount : (amount as num).toInt();
     final int baseSats =
         detailAmount; // Valor original do pagamento Lightning (sats do PIX)
-    if (!isReceived) {
+    if (receipt != null) {
+      detailAmount = receipt.total;
+    } else if (!isReceived) {
       final netFeeRaw = payment['fees'];
       detailAmount += netFeeRaw is int
           ? netFeeRaw
           : (netFeeRaw is num ? netFeeRaw.toInt() : 0);
       if (brixOutgoingFee != null) detailAmount += brixFeeSats;
-      if (correlatedOrderId != null) {
-        detailAmount +=
-            _platformFeeForOrder(correlatedOrderId!, baseSats: baseSats);
-      }
     }
-    // Ganho como Bro: incluir taxa de 3% do provedor no valor exibido
-    if (isGanhoBro) {
-      final providerFeeRaw = (baseSats * AppConfig.providerFeePercent).round();
-      detailAmount = baseSats + (providerFeeRaw < 1 ? 1 : providerFeeRaw);
-    }
+    // v1000: Ganho como Bro mostra o que CHEGOU (sem somar os 3% de novo).
+    // Conta e lucro do detalhamento saem do recebido (ver GanhoBro).
 
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF1A1A1A),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (context) => SafeArea(
+    return SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: SingleChildScrollView(
@@ -4778,23 +4876,12 @@ class _WalletScreenState extends State<WalletScreen> {
                       ? AppLocalizations.of(context).t('wallet_network_bitcoin')
                       : 'Lightning Network',
                 ),
-
-                // v673: MOSTRAR a descrição da transação — sem ela, um envio
-                // interno/automático vira "transação misteriosa" pro usuário
-                // (caso real 18/out: envio interno sem descrição visível virou
-                // ticket de suporte). Com a descrição, ele vê na hora do que
-                // se trata ("Bro - Ordem X", "BRIX", etc.).
-                if (description.isNotEmpty)
-                  _buildDetailRow(
-                      AppLocalizations.of(context).t('wallet_description'),
-                      description),
                 if (brixOutgoingFee != null)
                   _buildDetailRow('Destinatário recebeu', '$baseSats sats'),
 
-                // v630: Detalhamento universal de taxas — mostra a taxa REAL de
-                // rede/roteamento (campo `fees` do SDK Spark) em TODA transação,
-                // além de uma nota explicando taxa Bro (ganho) e da plataforma.
-                Builder(builder: (context) {
+                // A ordem consolidada tem uma só Taxa no quadro de custos.
+                if (receipt == null && (isReceived || correlatedOrder == null))
+                  Builder(builder: (context) {
                   final feesRaw = payment['fees'];
                   final int? networkFeeSats = feesRaw is int
                       ? feesRaw
@@ -4833,39 +4920,6 @@ class _WalletScreenState extends State<WalletScreen> {
                       if (totalBrixFeeSats > 0 ||
                           (networkFeeSats == null && brixOutgoingFee == null))
                         _buildDetailRow('taxa', feeValue),
-                      // v706: TODAS as taxas condensadas aqui — Bro provedor
-                      // (3%), app Bro (2%) e Spark. A nota embaixo virou uma
-                      // linha só; o detalhamento é que explica (pedido Carol).
-                      if (!isReceived && correlatedOrderId != null) ...[
-                        Builder(builder: (context) {
-                          final provFee =
-                              (baseSats * AppConfig.providerFeePercent).round();
-                          if (provFee <= 0) return const SizedBox.shrink();
-                          final pfText = _btcPrice > 0
-                              ? '$provFee sats (~$_fiatSymbol ${(provFee / 100000000 * _btcPrice).toStringAsFixed(2)})'
-                              : '$provFee sats';
-                          return _buildDetailRow(
-                            '💪 ${AppLocalizations.of(context).t('wallet_provider_fee')} (3%)',
-                            pfText,
-                          );
-                        }),
-                      ],
-                      // v704: taxa da plataforma consolidada AQUI no detalhe —
-                      // nunca escondida, mas sem virar item separado na lista.
-                      if (!isReceived && correlatedOrderId != null) ...[
-                        Builder(builder: (context) {
-                          final pf = _platformFeeForOrder(correlatedOrderId!,
-                              baseSats: baseSats);
-                          if (pf <= 0) return const SizedBox.shrink();
-                          final pfText = _btcPrice > 0
-                              ? '$pf sats (~$_fiatSymbol ${(pf / 100000000 * _btcPrice).toStringAsFixed(2)})'
-                              : '$pf sats';
-                          return _buildDetailRow(
-                            '💜 ${AppLocalizations.of(context).t('wallet_platform_fee')} (2%)',
-                            pfText,
-                          );
-                        }),
-                      ],
                       if (!isBrixPayment && brixOutgoingFee == null) ...[
                         const SizedBox(height: 8),
                         Container(
@@ -4938,8 +4992,7 @@ class _WalletScreenState extends State<WalletScreen> {
                         AppLocalizations.of(context).t('wallet_code'),
                         correlatedOrder.billCode,
                         monospace: true),
-                  // v406: Detalhamento de custos para o USUÁRIO (pagamento enviado)
-                  if (!isReceived && !isGanhoBro) ...[
+                  if (receipt != null) ...[
                     const SizedBox(height: 12),
                     const Divider(color: Color(0xFF333333)),
                     const SizedBox(height: 12),
@@ -4952,33 +5005,19 @@ class _WalletScreenState extends State<WalletScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Builder(builder: (context) {
-                      // v560: usar fórmula canônica (baseSats × 3%) — mesmo do invoice gerado.
-                      final billSats =
-                          (correlatedOrder!.btcAmount * 100000000).round();
-                      var provFeeSats =
-                          (billSats * AppConfig.providerFeePercent).round();
-                      if (provFeeSats < 1 && billSats > 0) provFeeSats = 1;
-                      final totalSats = billSats + provFeeSats;
-                      return Column(
-                        children: [
-                          _buildDetailRow(
-                            AppLocalizations.of(context).t('wallet_bill_value'),
-                            '$billSats sats',
-                          ),
-                          _buildDetailRow(
-                            AppLocalizations.of(context)
-                                .t('wallet_provider_fee'),
-                            '$provFeeSats sats',
-                          ),
-                          const Divider(color: Color(0xFF333333)),
-                          _buildDetailRow(
-                            AppLocalizations.of(context).t('wallet_total_paid'),
-                            '$totalSats sats',
-                          ),
-                        ],
-                      );
-                    }),
+                    _buildDetailRow(
+                      AppLocalizations.of(context).t('order_detail_bill_value'),
+                      '${receipt.bill} sats',
+                    ),
+                    _buildDetailRow(
+                      AppLocalizations.of(context).t('wallet_order_fee'),
+                      '${receipt.fee} sats',
+                    ),
+                    const Divider(color: Color(0xFF333333)),
+                    _buildDetailRow(
+                      AppLocalizations.of(context).t('order_detail_total_paid'),
+                      '${receipt.total} sats',
+                    ),
                   ],
                   // Provider fee breakdown for Bro earnings
                   if (isGanhoBro) ...[
@@ -4995,24 +5034,32 @@ class _WalletScreenState extends State<WalletScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    _buildDetailRow(
-                      AppLocalizations.of(context).t('wallet_pix_cost'),
-                      'R\$ ${correlatedOrder.amount.toStringAsFixed(2)} (~$baseSats sats)',
-                    ),
                     Builder(builder: (context) {
-                      final providerFeeSats = detailAmount - baseSats;
-                      final providerFeeBrl = correlatedOrder!.amount *
-                          AppConfig.providerFeePercent;
-                      return _buildDetailRow(
-                        '💰 ${AppLocalizations.of(context).t('wallet_your_profit')} (${(AppConfig.providerFeePercent * 100).toStringAsFixed(0)}%)',
-                        '+ $providerFeeSats sats (~R\$ ${providerFeeBrl.toStringAsFixed(2)})',
+                      final ordem = correlatedOrder!;
+                      final ganho = GanhoBro.de(
+                          recebidoSats: baseSats, btcAmount: ordem.btcAmount);
+                      final lucroBrl = ordem.btcPrice > 0
+                          ? ganho.lucroSats / 100000000 * ordem.btcPrice
+                          : ordem.amount * AppConfig.providerFeePercent;
+                      return Column(
+                        children: [
+                          _buildDetailRow(
+                            AppLocalizations.of(context).t('wallet_pix_cost'),
+                            'R\$ ${ordem.amount.toStringAsFixed(2)} (~${ganho.contaSats} sats)',
+                          ),
+                          _buildDetailRow(
+                            '💰 ${AppLocalizations.of(context).t('wallet_your_profit')} (${(AppConfig.providerFeePercent * 100).toStringAsFixed(0)}%)',
+                            '+ ${ganho.lucroSats} sats (~R\$ ${lucroBrl.toStringAsFixed(2)})',
+                          ),
+                          const Divider(color: Color(0xFF333333)),
+                          _buildDetailRow(
+                            AppLocalizations.of(context)
+                                .t('wallet_total_received'),
+                            '${ganho.recebidoSats} sats',
+                          ),
+                        ],
                       );
                     }),
-                    const Divider(color: Color(0xFF333333)),
-                    _buildDetailRow(
-                      AppLocalizations.of(context).t('wallet_total_received'),
-                      '$detailAmount sats',
-                    ),
                   ],
                 ],
 
@@ -5073,7 +5120,9 @@ class _WalletScreenState extends State<WalletScreen> {
                             context,
                             MaterialPageRoute(
                               builder: (_) => UserOrderDetailScreen(
-                                  orderId: correlatedOrder!.id),
+                                  orderId: correlatedOrder!.id,
+                                receipt: receipt,
+                              ),
                             ),
                           );
                         }
@@ -5095,7 +5144,7 @@ class _WalletScreenState extends State<WalletScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: ElevatedButton.icon(
-                    onPressed: () => _copyAllDetails(payment),
+                    onPressed: () => _copyAllDetails(payment, receipt, detailAmount),
                     icon: const Icon(Icons.copy, size: 18),
                     label: Text(
                         AppLocalizations.of(context).t('wallet_copy_all_data')),
@@ -5112,7 +5161,6 @@ class _WalletScreenState extends State<WalletScreen> {
             ),
           ),
         ),
-      ),
     );
   }
 
@@ -5170,11 +5218,11 @@ class _WalletScreenState extends State<WalletScreen> {
     );
   }
 
-  void _copyAllDetails(Map<String, dynamic> payment) {
+  void _copyAllDetails(
+      Map<String, dynamic> payment, WalletOrderReceipt? receipt, int detailAmount) {
     final isReceived =
         payment['type'] == 'received' || payment['direction'] == 'incoming';
-    final amount = payment['amountSats'] ?? payment['amount'] ?? 0;
-    final date = payment['createdAt'] ?? payment['timestamp'];
+    final date = _receipts.orderDate(payment) ?? payment['createdAt'] ?? payment['timestamp'];
     final description = payment['description']?.toString() ?? '';
     final paymentHash = payment['paymentHash']?.toString() ?? '';
     final paymentId = payment['id']?.toString() ?? '';
@@ -5184,8 +5232,14 @@ class _WalletScreenState extends State<WalletScreen> {
     buffer.writeln(AppLocalizations.of(context).t('wallet_copy_header'));
     buffer.writeln(
         '${AppLocalizations.of(context).t('payment_type')}: ${isReceived ? AppLocalizations.of(context).t('wallet_received') : AppLocalizations.of(context).t('wallet_sent')}');
-    buffer.writeln(
-        '${AppLocalizations.of(context).t('payment_value_label')}: $amount sats');
+    final l = AppLocalizations.of(context);
+    if (receipt == null) {
+      buffer.writeln("${l.t('payment_value_label')}: $detailAmount sats");
+    } else {
+      buffer.writeln("${l.t('order_detail_bill_value')}: ${receipt.bill} sats");
+      buffer.writeln("${l.t('wallet_order_fee')}: ${receipt.fee} sats");
+      buffer.writeln("${l.t('order_detail_total_paid')}: ${receipt.total} sats");
+    }
     if (date != null)
       buffer.writeln(
           '${AppLocalizations.of(context).t('wallet_date_time')}: ${_formatDateFull(date)}');

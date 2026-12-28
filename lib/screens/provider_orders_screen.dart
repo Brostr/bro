@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/collateral_provider.dart';
 import '../providers/order_provider.dart';
+import '../utils/provider_credit.dart';
 import '../providers/breez_provider_export.dart';
 import '../providers/provider_balance_provider.dart';
 import '../services/escrow_service.dart';
@@ -14,12 +15,15 @@ import '../services/nostr_service.dart';
 import '../services/secure_storage_service.dart';
 import '../services/local_collateral_service.dart';
 import '../services/notification_service.dart';
+import '../services/order_realtime_service.dart';
 import '../services/bitcoin_price_service.dart';
 import '../models/collateral_tier.dart';
 import '../config.dart';
 import '../config/payment_methods.dart';
 import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
+import '../utils/order_sort.dart';
+import '../widgets/divisoria_encerradas.dart';
 import 'provider_order_detail_screen.dart';
 
 /// Helper para substring seguro - evita RangeError em strings curtas
@@ -27,6 +31,107 @@ String _safeSubstring(String? s, int start, int end) {
   if (s == null) return 'null';
   if (s.length <= start) return s;
   return s.substring(start, s.length < end ? s.length : end);
+}
+
+// Somente os valores necessários ao registro local, sem reter o mapa da ordem.
+typedef _ProviderGain = ({double amount, int feeSats});
+
+/// Cache e sincronização podem entregar a mesma ordem ou sinais diferentes.
+/// Uma fila por tela, uma gravação por vez, no máximo uma entrada por ordem.
+class ProviderCreditRecorder {
+  ProviderCreditRecorder({
+    required ProviderBalanceProvider Function() ledger,
+    required bool Function() active,
+  })  : _ledger = ledger,
+        _active = active;
+
+  final ProviderBalanceProvider Function() _ledger;
+  final bool Function() _active;
+  ProviderBalanceProvider? _source;
+  String? _owner;
+  Completer<void>? _running;
+  Map<String, _ProviderGain> _pending = {};
+  final Map<String, _ProviderGain> _retry = {};
+
+  Future<void> record(List<Map<String, dynamic>> orders) async {
+    if (!_active()) return;
+    final ledger = _ledger();
+    final balance = ledger.balance;
+    if (balance == null || ledger.isLoading) return;
+    if (!identical(ledger, _source) || _owner != balance.providerId) {
+      _source = ledger;
+      _owner = balance.providerId;
+      _pending = {};
+      _retry.clear();
+    }
+
+    // Não reconstruir o índice a cada ganho de um mesmo lote.
+    final recorded = balance.transactions
+        .where((t) => t.type == 'earning')
+        .map((t) => t.orderId)
+        .toSet();
+    if (_running == null && _retry.isNotEmpty) {
+      _retry.removeWhere((id, _) => recorded.contains(id));
+      _pending.addAll(_retry);
+      _retry.clear();
+    }
+    for (final order in orders) {
+      if (order['providerId'] != _owner) continue;
+      final id = order['id'];
+      if (id is! String || id.isEmpty) continue;
+      final meta = order['metadata'];
+      if (recorded.contains(id) || (meta is Map && meta['lostRace'] == true)) {
+        _pending.remove(id);
+        _retry.remove(id);
+        continue;
+      }
+      // Ausência de evidência não desfaz um sinal positivo intermediário.
+      if (!hasProviderCredit(meta) || _retry.containsKey(id)) continue;
+      final amount = order['amount'] ?? 0;
+      final btc = order['btcAmount'];
+      if (amount is! num || !amount.isFinite || btc is! num) continue;
+      final sats = btc.toDouble() * 100000000;
+      if (!sats.isFinite || sats.round() <= 0) continue;
+      final fee = (sats.round() * EscrowService.providerFeePercent / 100).round();
+      _pending[id] = (amount: amount.toDouble(), feeSats: fee < 1 ? 1 : fee);
+    }
+
+    final running = _running;
+    if (running != null) return running.future;
+    if (_pending.isEmpty) return;
+    final done = _running = Completer<void>();
+    try {
+      while (_pending.isNotEmpty && _active()) {
+        final target = _ledger();
+        if (!identical(target, _source) ||
+            target.isLoading || target.balance?.providerId != _owner) {
+          _pending.clear();
+          _retry.clear();
+          break;
+        }
+        final batch = _pending;
+        final id = batch.keys.first;
+        final gain = batch[id]!;
+        var saved = false;
+        try {
+          saved = await target.addEarning(
+            orderId: id,
+            amountSats: gain.feeSats.toDouble(),
+            orderDescription: 'Ordem ${_safeSubstring(id, 0, 8)} - R\$ ${gain.amount.toStringAsFixed(2)}',
+          );
+        } catch (_) {
+          broLog('Falha ao registrar ganho local; reavaliar na próxima atualização.');
+        }
+        if (!identical(batch, _pending)) continue;
+        final remaining = batch.remove(id);
+        // A falha de uma ordem não deve impedir as demais nem girar em loop.
+        if (!saved && remaining != null) _retry[id] = remaining;
+      }
+    } finally {
+      _running = null;
+      done.complete();
+    }
+  }
 }
 
 /// Tela de ordens do provedor com abas: Disponíveis, Minhas Ordens, Estatísticas
@@ -83,6 +188,10 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
     
     // Salvar modo provedor com pubkey do usuário
     SecureStorageService.setProviderMode(true, userPubkey: widget.providerId);
+
+    // v983 [P5]: assinar ordens NOVAS enquanto o modo Bro estiver ativo.
+    // Sem isto, ordem nova só aparecia no próximo poll (40–50 s).
+    OrderRealtimeService().setWatchNewOrders(true);
     
     // Load persisted seen order IDs so widget rebuilds don't re-notify
     _loadSeenOrderIds();
@@ -96,7 +205,13 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       // antes de iniciar o sync pesado do Nostr. Isso elimina o "zeramento" da lista
       // e mostra as ordens terminais (completed/cancelled) instantaneamente.
       _loadOrdersFromProvider();
-      
+
+      // v983 [N1]: ao ABRIR a tela, o historico do provedor e atualizado.
+      // O sync nao o busca mais a cada ciclo (o resultado era descartado e o
+      // fallback de relay de 38-50 s podia sobrepor), entao a tela e quem
+      // pede dado fresco.
+      context.read<OrderProvider>().forceProviderHistoryForV983();
+
       _loadOrders();
       _startOrdersPolling(); // Iniciar polling de ordens
     });
@@ -181,6 +296,14 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       if (_isLoading || _isSyncingNostr) {
         return;
       }
+
+      // v983 [N1]: a cada 10 min, atualizar o historico do provedor em
+      // segundo plano. `precisaAtualizarHistoricoDoProvedor` ja recusa
+      // quando ha sync em andamento (nao sobrepoe).
+      final op = context.read<OrderProvider>();
+      if (op.precisaAtualizarHistoricoDoProvedor(DateTime.now())) {
+        op.forceProviderHistoryForV983();
+      }
       
       try {
         final orderProvider = context.read<OrderProvider>();
@@ -247,7 +370,17 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
           })
           .toList();
     });
+    // O sinal de recebimento também pode chegar com a tela já aberta.
+    unawaited(_recordProviderCredits(_myOrders));
   }
+
+  late final ProviderCreditRecorder _creditRecorder = ProviderCreditRecorder(
+    ledger: () => context.read<ProviderBalanceProvider>(),
+    active: () => mounted,
+  );
+
+  Future<void> _recordProviderCredits(List<Map<String, dynamic>> orders) =>
+      _creditRecorder.record(orders);
   
   /// Handler para mudança de aba - usa dados locais (sem resync Nostr)
   void _onTabChanged() {
@@ -277,7 +410,11 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       _orderProviderRef?.exitProviderMode();
     } catch (e) {
     }
-    
+
+    // v983 [P5]: parar de assinar ordens novas ao sair da tela. Quem não
+    // está em Disponíveis não precisa receber todas as ordens do mundo.
+    OrderRealtimeService().setWatchNewOrders(false);
+
     super.dispose();
   }
 
@@ -349,13 +486,34 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       
       // Sync pesado do Nostr roda em background e atualiza a lista quando terminar.
       // NÃO bloqueia a ativação do tier.
+      //
+      // v983 [N1]: o sync não busca mais o histórico do provedor a cada ciclo
+      // (o resultado era descartado e o fallback de relay de 38-50 s podia
+      // sobrepor). Quem precisa de dado fresco é esta tela - no pull-to-refresh
+      // e na ativação do tier.
+      if (isRefresh) orderProvider.forceProviderHistoryForV983();
       await orderProvider.fetchOrders(forProvider: true);
-      
+
+      // v999: o aviso de "Tier ajustado" só sai agora, com o status das ordens
+      // já sincronizado e o saldo relido (antes saía no initialize, com dados
+      // do disco).
+      try {
+        final saldoAssentado = await breezProvider.getBalance();
+        await collateralProvider.avaliarTierAssentado(
+          walletBalance:
+              int.tryParse(saldoAssentado['balance']?.toString() ?? '0') ?? walletBalance,
+          committedSats: orderProvider.committedSats,
+        );
+      } catch (e) {
+        broLog('⚠️ reavaliação do tier após o sync falhou: $e');
+      }
+
       if (mounted) {
         setState(() {
           _isSyncingNostr = false;
         });
       }
+
       
       // Pegar pubkey do provedor
       final nostrService = NostrService();
@@ -365,7 +523,29 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       // - myAcceptedOrders: Ordens que EU ACEITEI como Bro (providerId == minha pubkey)
       // - availableOrdersForProvider: Ordens de OUTROS disponíveis para aceitar
       // NUNCA usar 'orders' que inclui ordens criadas pelo usuário!
-      final myOrdersFromProvider = orderProvider.myAcceptedOrders;
+      //
+      // v892 [CRÍTICO]: o histórico do provedor vem do APARELHO, não do fetch.
+      //
+      // O R5b (v785) monta a lista do provedor SÓ com o snapshot HTTP do
+      // watchtower. Mas o snapshot EXCLUI ordens terminais por design
+      // (nostrWatchtowerService.getAvailableOrdersSnapshot:
+      // `if (terminal.has(snap.lastStatus)) continue`). Resultado: as ordens
+      // concluídas do provedor sumiam da aba "Minhas" — parecia que o
+
+      // nos relays, 2 na tela.
+      //
+
+      //   - snapshot/relay = só ordens ATIVAS (disponíveis + em andamento)
+      //   - histórico = o que está salvo no aparelho, sincronizado depois
+      //
+      // `orderProvider.orders` é a fonte de verdade local: carregada do disco
+      // no boot (_loadSavedOrders) e atualizada pelo sync. Ler daqui não gasta
+      // rede nem RAM — é a mesma lista que já está em memória.
+      final myOrdersFromProvider = orderProvider.orders
+          .where((o) =>
+              o.providerId == _currentPubkey &&
+              o.userPubkey != _currentPubkey)
+          .toList();
       final availableFromProvider = orderProvider.availableOrdersForProvider;
       List<Map<String, dynamic>> available = [];
       List<Map<String, dynamic>> myOrders = [];
@@ -421,33 +601,8 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       }
       if (seenIdsChanged) _saveSeenOrderIds();
 
-      // ========== REGISTRAR GANHOS DE ORDENS COMPLETADAS ==========
-      // Verificar ordens completadas e registrar ganhos que ainda não foram registrados
-      final providerBalanceProvider = context.read<ProviderBalanceProvider>();
-      for (final order in myOrders) {
-        final status = order['status'] as String?;
-        if (status == 'completed' || status == 'liquidated') {
-          final orderId = order['id'] as String? ?? '';
-          if (orderId.isEmpty) continue; // Pular ordens sem ID
-          final amount = (order['amount'] as num?)?.toDouble() ?? 0;
-          final btcAmount = (order['btcAmount'] as num?)?.toDouble() ?? 0;
-          
-          // Calcular ganho: 3% do valor em sats
-          final totalSats = (btcAmount * 100000000).round();
-          var providerFeeSats = (totalSats * EscrowService.providerFeePercent / 100).round();
-          if (providerFeeSats < 1 && totalSats > 0) providerFeeSats = 1;
-          
-          // Tentar registrar ganho (método verifica se já foi registrado para evitar duplicação)
-          final registered = await providerBalanceProvider.addEarning(
-            orderId: orderId,
-            amountSats: providerFeeSats.toDouble(),
-            orderDescription: 'Ordem ${orderId.substring(0, 8)} - R\$ ${amount.toStringAsFixed(2)}',
-          );
-          
-          if (registered) {
-          }
-        }
-      }
+      if (!mounted) return;
+      await _recordProviderCredits(myOrders);
 
       if (mounted) {
         setState(() {
@@ -456,6 +611,44 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
           _isLoading = false;
         });
         _lastOrderCount = available.length;
+
+        // v892: diagnóstico do histórico do provedor. Se o número aqui for
+        // menor que o esperado, o problema está em `_orders` (disco/sync),
+        // não na tela.
+        final allMine = orderProvider.orders
+            .where((o) => o.providerId == _currentPubkey)
+            .toList();
+        final byStatus = <String, int>{};
+        for (final o in allMine) {
+          byStatus[o.status] = (byStatus[o.status] ?? 0) + 1;
+        }
+        broLog('📊 [v892] histórico do provedor: ${myOrders.length} na lista, '
+            '${allMine.length} em _orders com providerId==eu. '
+            'Por status: $byStatus');
+        final semProvider = orderProvider.orders
+            .where((o) =>
+                (o.providerId == null || o.providerId!.isEmpty) &&
+                o.userPubkey != _currentPubkey)
+            .length;
+        if (semProvider > 0) {
+          broLog('⚠️ [v892] $semProvider ordem(ns) sem providerId — '
+              'não entram no histórico do provedor');
+        }
+
+        // v893: dump dos providerId REAIS. Sem isso não dá para saber se o
+        // problema é o filtro ou o dado gravado.
+        final meShort = (_currentPubkey ?? '').length >= 8
+            ? _currentPubkey!.substring(0, 8)
+            : '${_currentPubkey}';
+        broLog('🔎 [v893] eu=$meShort, ${orderProvider.orders.length} ordens em _orders');
+        final provCount = <String, int>{};
+        for (final o in orderProvider.orders) {
+          final p = (o.providerId == null || o.providerId!.isEmpty)
+              ? '(vazio)'
+              : o.providerId!.substring(0, 8);
+          provCount[p] = (provCount[p] ?? 0) + 1;
+        }
+        broLog('🔎 [v893] providerId das ordens em memória: $provCount');
       }
     } catch (e) {
       if (mounted) {
@@ -987,7 +1180,7 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  l.tp('prov_ord_earning', {'amount': (amount * EscrowService.providerFeePercent / 100).toStringAsFixed(2), 'percent': EscrowService.providerFeePercent.toString()}),
+                  l.tp('prov_ord_earning_estimate', {'amount': (amount * EscrowService.providerFeePercent / 100).toStringAsFixed(2), 'percent': EscrowService.providerFeePercent.toString()}),
                   style: const TextStyle(color: Colors.green, fontSize: 14, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 12),
@@ -1096,13 +1289,29 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       );
     }
     
-    // Ordenar por data (mais recente primeiro)
-    final sortedOrders = List<Map<String, dynamic>>.from(_myOrders)
-      ..sort((a, b) {
-        final dateA = DateTime.parse(a['created_at'] ?? a['createdAt'] ?? DateTime.now().toIso8601String());
-        final dateB = DateTime.parse(b['created_at'] ?? b['createdAt'] ?? DateTime.now().toIso8601String());
-        return dateB.compareTo(dateA);
-      });
+    // v999: em aberto primeiro; concluídas/canceladas/resolvidas abaixo.
+    String? statusParaOrdem(Map<String, dynamic> o) =>
+        (o['metadata'] is Map && o['metadata']['lostRace'] == true)
+            ? 'cancelled' // corrida perdida: nada a concluir
+            : o['status'] as String?;
+    Map<String, dynamic>? metadataDe(Map<String, dynamic> o) =>
+        o['metadata'] is Map
+            ? Map<String, dynamic>.from(o['metadata'] as Map)
+            : null;
+    final sortedOrders = ordenarAbertasPrimeiro<Map<String, dynamic>>(
+      _myOrders,
+      status: statusParaOrdem,
+      criadaEm: (o) => DateTime.tryParse(
+              (o['created_at'] ?? o['createdAt'] ?? '').toString()) ??
+          DateTime.now(),
+      metadata: metadataDe,
+    );
+    // v1002: linha entre as em aberto e as encerradas.
+    final encerradasDesde = inicioDasEncerradas<Map<String, dynamic>>(
+      sortedOrders,
+      status: statusParaOrdem,
+      metadata: metadataDe,
+    );
     
     return RefreshIndicator(
       onRefresh: () => _loadOrders(isRefresh: true),
@@ -1116,7 +1325,14 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
           if (index == sortedOrders.length) {
             return const SizedBox(height: 80);
           }
-          return _buildMyOrderCard(sortedOrders[index]);
+          final card = _buildMyOrderCard(sortedOrders[index]);
+          if (index != encerradasDesde) return card;
+          return Column(
+            children: [
+              DivisoriaDeEncerradas(texto: l.t('orders_closed_divider')),
+              card,
+            ],
+          );
         },
       ),
     );
@@ -1135,6 +1351,7 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
 
     // v805: corrida perdida — badge "Perdida" em vez de "aceita"
     final lostRace = order['metadata']?['lostRace'] == true;
+    final credited = hasProviderCredit(order['metadata']);
     final statusInfo = lostRace
         ? <String, dynamic>{
             'label': 'Perdida',
@@ -1209,15 +1426,20 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    Text(
-                      l.tp('prov_ord_earning', {'amount': earning.toStringAsFixed(2), 'percent': EscrowService.providerFeePercent.toString()}),
-                      style: TextStyle(
-                        color: status == 'completed' ? Colors.green : Colors.white54,
-                        fontSize: 13,
-                        fontWeight: status == 'completed' ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-                    const Spacer(),
+                    if (!lostRace)
+                      Expanded(
+                        child: Text(
+                          l.tp(credited ? 'prov_ord_earning' : 'prov_ord_earning_estimate',
+                              {'amount': earning.toStringAsFixed(2), 'percent': EscrowService.providerFeePercent.toString()}),
+                          style: TextStyle(
+                            color: credited ? Colors.green : Colors.white54,
+                            fontSize: 13,
+                            fontWeight: credited ? FontWeight.bold : FontWeight.normal,
+                          ),
+                        ),
+                      )
+                    else
+                      const Spacer(),
                     // ID da ordem para controle
                     const Icon(Icons.tag, color: Colors.white38, size: 12),
                     const SizedBox(width: 4),
@@ -1378,10 +1600,12 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
     // inflava "em andamento" pra sempre e nada batia com a realidade.
     bool live(Map<String, dynamic> o) => o['metadata']?['lostRace'] != true;
     const terminal = ['completed', 'liquidated', 'cancelled', 'refunded'];
+    // v999: pagamento já recebido conta como concluída mesmo se o status local
+    // ainda não alcançou o 'completed' do comprador (o sync pode demorar).
     final completedOrders = _myOrders.where((o) =>
-        (o['status'] == 'completed' || o['status'] == 'liquidated') && live(o)).length;
+        countsAsProviderCompletion(o['status'], o['metadata'])).length;
     final pendingOrders = _myOrders.where((o) =>
-        !terminal.contains(o['status']) && live(o)).length;
+        !terminal.contains(o['status']) && !hasProviderCredit(o['metadata']) && live(o)).length;
     final totalOrders = _myOrders.where(live).length;
     
     return Container(
@@ -1433,9 +1657,11 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
   Widget _buildEarningsCard() {
     final l = AppLocalizations.of(context)!;
     // Mesmo filtro das estatísticas: só ordens reais (sem corrida perdida).
+    // v999: só BRL entra na soma em R$ (ordens em ARS/USD tinham o valor
+    // somado como se fosse reais) e o pagamento já recebido conta.
     final completedOrders = _myOrders.where((o) =>
-        (o['status'] == 'completed' || o['status'] == 'liquidated') &&
-        o['metadata']?['lostRace'] != true);
+        hasProviderCredit(o['metadata']) &&
+        ((o['currency'] as String?) ?? 'BRL').toUpperCase() == 'BRL');
     double totalEarnings = 0;
     for (final order in completedOrders) {
       final amount = (order['amount'] as num).toDouble();

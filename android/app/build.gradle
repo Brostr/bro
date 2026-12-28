@@ -2,13 +2,27 @@ plugins {
     id "com.android.application"
     id "kotlin-android"
     id "dev.flutter.flutter-gradle-plugin"
-    id "com.google.gms.google-services"
+    id "com.google.gms.google-services" apply false
 }
 
 def keystoreProperties = new Properties()
 def keystorePropertiesFile = rootProject.file('key.properties')
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+// AMBIENTE DE TESTE LOCAL (Opção C).
+// Ligado por variável de ambiente no build de teste:
+//   $env:BRO_TEST_ENV = "true"
+//   flutter build apk --release --dart-define=TEST_ENV=true ...
+// Em produção (variável ausente) nada muda: cleartext continua bloqueado.
+def broTestEnv = System.getenv("BRO_TEST_ENV") == "true"
+
+// O google-services.json só tem app.bro.mobile e app.brostr. O build de teste
+// usa applicationId app.bro.mobile.test e não recebe push (backend local),
+// então o plugin do Google Services é desligado nesse build.
+if (!broTestEnv) {
+    apply plugin: "com.google.gms.google-services"
 }
 
 android {
@@ -50,6 +64,28 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    // Build de teste: applicationId separado para instalar AO LADO do Bro real.
+    // O google-services.json só tem app.bro.mobile e app.brostr — o build de
+    // teste não usa FCM (o backend local não manda push), então o plugin do
+    // Google Services é desligado nesse build.
+    if (broTestEnv) {
+        defaultConfig {
+            applicationIdSuffix = ".test"
+            // += preserva o applicationName que o plugin do Flutter injeta.
+            manifestPlaceholders += [
+                appLabel: "Bro Teste",
+                networkSecurityConfig: "@xml/network_security_config_test",
+            ]
+        }
+    } else {
+        defaultConfig {
+            manifestPlaceholders += [
+                appLabel: "Bro",
+                networkSecurityConfig: "@xml/network_security_config",
+            ]
+        }
     }
 
     buildTypes {

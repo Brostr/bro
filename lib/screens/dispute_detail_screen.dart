@@ -11,10 +11,12 @@ import '../services/nip44_service.dart';
 import '../services/nostr_order_service.dart';
 import '../services/storage_service.dart';
 import '../services/api_service.dart';
+import '../services/dispute_service.dart';
 import '../services/provider_payment_guard.dart';
 import '../config.dart';
 import '../widgets/dispute_chat.dart';
 import '../utils/image_compress.dart';
+import '../utils/pix_e2e.dart';
 
 /// Tela de detalhes de disputa para o mediador (admin)
 /// Mostra TODOS os dados da disputa, comprovante, e controles de resolução
@@ -28,9 +30,16 @@ class DisputeDetailScreen extends StatefulWidget {
 }
 
 class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
+  /// v1004: rascunhos das mensagens da mediação (resolução por orderId,
+  /// mensagem por orderId|destino). Estático: sobrevive ao diálogo e à tela
+  /// fecharem — 10/12 05:44 o botão Início do Android, colado no teclado,
+  /// mandou o app para segundo plano no meio da digitação.
+  static final Map<String, String> _rascunhosResolucao = {};
+
   bool _isLoading = false;
   bool _isResolved = false;
   String? _resolvedDirection; // v338: 'resolved_provider' ou 'resolved_user'
+  bool _resolvedSemCulpado = false; // v993
   bool _adminPaidProvider = false;
   bool _isAdminPaying = false;
   String? _proofImageData;
@@ -40,6 +49,7 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
   // Provider ID pode ser descoberto dinamicamente se não estiver nos dados da disputa
   String? _resolvedProviderId;
   String? _fetchedE2eId; // v236: E2E ID buscado do comprovante
+  String? _fetchedConfirmationCode; // v890f: código informado pelo provedor (não é E2E)
 
   // v648: duplo aceite. Quando dois provedores aceitam a mesma ordem (race),
   // guardamos TODOS os aceites e o canônico (o mais antigo). O escrow continua
@@ -237,6 +247,7 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
         setState(() {
           _isResolved = true;
           _resolvedDirection = resText;
+          _resolvedSemCulpado = resolution['semCulpado'] == true;
         });
         // Persistir localmente para futuras consultas
         await StorageService().markDisputeResolved(orderId, resText);
@@ -416,6 +427,13 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
         if (e2e != null && e2e.isNotEmpty) {
           _fetchedE2eId = e2e;
         }
+        // v890f: código informado pelo provedor que NÃO é E2E do BCB.
+        // Antes o fetch devolvia `confirmationCode` mas a tela não guardava —
+        // a mediadora nunca via o que o Bro digitou.
+        final code = result['confirmationCode'] as String?;
+        if (code != null && code.isNotEmpty) {
+          _fetchedConfirmationCode = code;
+        }
         // v645: derivar a etapa de abertura quando o evento não a informa.
         // Se o provedor entregou comprovante (proof ou E2E), a ordem estava
         // 'awaiting_confirmation' quando a disputa abriu.
@@ -559,7 +577,9 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
                           const Icon(Icons.check_circle, color: Colors.green, size: 24),
                           const SizedBox(width: 8),
                           Text(
-                            _resolvedDirection == 'resolved_provider'
+                            _resolvedSemCulpado
+                                ? 'Cancelada sem Culpado'
+                                : _resolvedDirection == 'resolved_provider'
                                 ? 'Resolvida a Favor do Provedor'
                                 : _resolvedDirection == 'resolved_user'
                                     ? 'Resolvida a Favor do Usuário'
@@ -1122,10 +1142,11 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
     }
     
     // Validar formato do E2E
-    // Formato padrão: E + 8 dígitos ISPB + 14 dígitos datetime + 11 caracteres alfanuméricos
-    // Ex: E09089356202602251806abc123def45
-    final e2eRegex = RegExp(r'^E(\d{8})(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(.+)$');
-    final match = e2eRegex.firstMatch(e2eId);
+    // v890d: formato oficial do BCB = E + ISPB(8) + YYYYMMDDHHMM(12) + 11
+    // alfanumericos = 32 chars. A regex antiga exigia SEGUNDOS e rejeitava
+    // todo E2E verdadeiro (ver lib/utils/pix_e2e.dart).
+    final e2eParsed = PixE2e.parse(e2eId);
+    final match = e2eParsed != null;
     
     // Dados da disputa para cruzamento
     final disputeDate = widget.dispute['createdAt'] as String? ?? '';
@@ -1151,27 +1172,25 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
     
     List<Widget> validationItems = [];
     
-    if (match != null) {
-      final ispb = match.group(1)!;
-      final year = match.group(2)!;
-      final month = match.group(3)!;
-      final day = match.group(4)!;
-      final hour = match.group(5)!;
-      final minute = match.group(6)!;
-      final second = match.group(7)!;
+    if (match) {
+      final ispb = e2eParsed.ispb;
+      // v890f: o E2E e UTC. Comparacao usa UTC; exibicao usa local.
+      final e2eDt = e2eParsed.dateTime; // UTC
+      final e2eLocal = e2eParsed.dateTimeLocal;
+      final year = e2eLocal.year.toString().padLeft(4, '0');
+      final month = e2eLocal.month.toString().padLeft(2, '0');
+      final day = e2eLocal.day.toString().padLeft(2, '0');
+      final hour = e2eLocal.hour.toString().padLeft(2, '0');
+      final minute = e2eLocal.minute.toString().padLeft(2, '0');
       
       final bankName = ispbMap[ispb] ?? 'Banco ISPB $ispb';
-      final dateFromE2e = '$day/$month/$year $hour:$minute:$second';
+      final dateFromE2e = '$day/$month/$year $hour:$minute';
       
       // Verificar se data do E2E bate com período da disputa
       bool dateMatch = true;
       if (disputeDate.isNotEmpty) {
         try {
           final disputeDt = DateTime.parse(disputeDate);
-          final e2eDt = DateTime(
-            int.parse(year), int.parse(month), int.parse(day),
-            int.parse(hour), int.parse(minute), int.parse(second),
-          );
           // Deve ser antes da disputa e dentro de 48h
           final diff = disputeDt.difference(e2eDt);
           dateMatch = diff.inHours >= 0 && diff.inHours <= 48;
@@ -1932,22 +1951,39 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
       final e2eId = _fetchedE2eId ?? 
                     dispute['e2eId'] as String? ?? 
                     dispute['proof_e2eId'] as String? ?? '';
+
+      // v890d: código informado pelo provedor que NÃO é E2E do BCB. Mostrado
+      // à mediadora como informação, sem a flag de "E2E inválido" — antes o
+      // código era publicado no 30081 mas nenhuma tela lia.
+      // v890f: agora também vem do fetch do comprovante (_fetchedConfirmationCode).
+      final providerCode = _fetchedConfirmationCode
+          ?? dispute['confirmationCode'] as String?
+          ?? '';
+      if (providerCode.isNotEmpty) {
+        findings.add({
+          'icon': '🔵',
+          'text': 'Código informado pelo provedor: "$providerCode" (não é E2E do Banco Central — não conta como prova de PIX)',
+          'severity': 'blue',
+        });
+      }
       
       if (e2eId.isEmpty) {
         proofMissingE2e = true;
         score -= 0.35;
         findings.add({'icon': '🔴', 'text': 'Código E2E do PIX AUSENTE — toda transação PIX gera um identificador E2E único e obrigatório. Sem ele, é impossível comprovar que qualquer pagamento PIX foi realizado. Comprovante sem E2E não tem validade.', 'severity': 'red'});
       } else {
-        final e2eRegex = RegExp(r'^E(\d{8})(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(.+)$');
-        final match = e2eRegex.firstMatch(e2eId);
+        final e2eParsed = PixE2e.parse(e2eId);
         
-        if (match != null) {
-          final ispb = match.group(1)!;
-          final year = match.group(2)!;
-          final month = match.group(3)!;
-          final day = match.group(4)!;
-          final hour = match.group(5)!;
-          final minute = match.group(6)!;
+        if (e2eParsed != null) {
+          final ispb = e2eParsed.ispb;
+          // v890f: o E2E e UTC. Comparacao usa UTC; exibicao usa local.
+          final e2eDt = e2eParsed.dateTime; // UTC
+          final e2eLocal = e2eParsed.dateTimeLocal;
+          final year = e2eLocal.year.toString().padLeft(4, '0');
+          final month = e2eLocal.month.toString().padLeft(2, '0');
+          final day = e2eLocal.day.toString().padLeft(2, '0');
+          final hour = e2eLocal.hour.toString().padLeft(2, '0');
+          final minute = e2eLocal.minute.toString().padLeft(2, '0');
           
           const ispbMap = {
             '00000000': 'Banco do Brasil', '00360305': 'Caixa Econômica',
@@ -1974,10 +2010,6 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
           if (createdAtStr.isNotEmpty) {
             try {
               final disputeDt = DateTime.parse(createdAtStr);
-              final e2eDt = DateTime(
-                int.parse(year), int.parse(month), int.parse(day),
-                int.parse(hour), int.parse(minute),
-              );
               final diff = disputeDt.difference(e2eDt);
               
               if (diff.inHours < 0) {
@@ -1993,12 +2025,6 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
                 findings.add({'icon': '🔴', 'text': 'Data do E2E ($day/$month/$year $hour:$minute) é de ${diff.inDays} dias ANTES da disputa — possível reutilização de comprovante antigo', 'severity': 'red'});
               }
             } catch (_) {}
-          }
-
-          final tail = match.group(8) ?? '';
-          if (tail.length < 8) {
-            score -= 0.10;
-            findings.add({'icon': '🔴', 'text': 'Hash do E2E truncado ($tail) — código parece ter sido editado ou digitado manualmente', 'severity': 'red'});
           }
         } else {
           proofHasInvalidE2e = true;
@@ -2547,12 +2573,22 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
   }
   
   void _showResolveDialog(String resolveFor) {
-    final messageController = TextEditingController();
+    // v1004: o texto digitado sobrevive se o diálogo fechar (toque fora,
+    // botão Início do Android ao lado do teclado — 10/12 05:44) e for aberto
+    // de novo.
+    final messageController =
+        TextEditingController(text: _rascunhosResolucao[orderId] ?? '');
+    messageController.addListener(
+        () => _rascunhosResolucao[orderId] = messageController.text);
     final isUser = resolveFor == 'resolved_user';
+    bool semCulpado = false;
     
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
+      // v1004: toque fora do diálogo não apaga a mensagem sendo digitada.
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
         backgroundColor: const Color(0xFF1A1A2E),
         title: Row(
           children: [
@@ -2578,6 +2614,19 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
                   : '⚠️ O provedor manterá os sats do serviço.\nO usuário será notificado da decisão.',
                 style: TextStyle(color: isUser ? Colors.blue.shade200 : Colors.green.shade200, fontSize: 12),
               ),
+              if (isUser) ...[
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  value: semCulpado,
+                  onChanged: (v) => setDialogState(() => semCulpado = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  activeColor: Colors.blue,
+                  title: const Text('Sem culpado', style: TextStyle(color: Colors.white, fontSize: 14)),
+                  subtitle: const Text('Cancela sem marcar o provedor como perdedor',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                ),
+              ],
               // v648: com duplo aceite, deixar explícito PARA QUAL provedor vão os
               // fundos (o canônico), para não pagar errado.
               if (!isUser && _hasDoubleAccept && _canonicalProviderId != null) ...[
@@ -2628,12 +2677,14 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
                 return;
               }
               Navigator.pop(ctx);
-              _executeResolution(resolveFor, messageController.text.trim());
+              _executeResolution(resolveFor, messageController.text.trim(),
+                  semCulpado: isUser && semCulpado);
             },
             style: ElevatedButton.styleFrom(backgroundColor: isUser ? Colors.blue : Colors.green),
             child: const Text('Confirmar Resolução', style: TextStyle(color: Colors.white)),
           ),
         ],
+      ),
       ),
     );
   }
@@ -2725,6 +2776,10 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
       return;
     }
 
+    if (!ProviderPaymentGuard.tryAcquire(guardKey)) {
+      if (mounted) setState(() => _isAdminPaying = false);
+      return;
+    }
     try {
       // 1. Buscar providerInvoice do evento COMPLETE no Nostr
       final nostrService = NostrOrderService();
@@ -2756,101 +2811,22 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
 
       // 2. Pagar via Breez Spark (carteira do admin)
       final breezProvider = context.read<BreezProvider>();
-      bool paymentSuccess = false;
-      String paymentError = '';
-      String? paidHash;
-
-      // v635: re-checa se uma tentativa ANTERIOR (que ficou pending/timeout) na
-      // verdade liquidou antes de tentar pagar de novo.
-      final priorHash = ProviderPaymentGuard.attemptHashFor(guardKey);
-      if (priorHash != null && priorHash.isNotEmpty && breezProvider.isInitialized) {
-        try {
-          final st = await breezProvider.checkPaymentStatus(priorHash);
-          if (st['paid'] == true) {
-            broLog('🛡️ [AdminPay] Tentativa anterior JÁ liquidou ($priorHash) — não pagando de novo');
-            await ProviderPaymentGuard.markPaid(guardKey, paymentHash: priorHash);
-            paymentSuccess = true;
-            paidHash = priorHash;
-          }
-        } catch (_) {}
+      final estado = await ProviderPaymentGuard.reconciliar(
+          guardKey, breezProvider.consultaDeEnvios());
+      var pago = estado == Reconciliacao.jaPago;
+      if (!pago && estado != Reconciliacao.esperar) {
+        final resultado = await breezProvider.enviarInvoiceDaOrdem(
+            guardKey, providerInvoice,
+            falhaConfirmada: estado == Reconciliacao.pagarDeNovo);
+        pago = resultado?['success'] == true;
+        if (pago) await ProviderPaymentGuard.markPaid(guardKey);
       }
-
-      // Lock síncrono anti-concorrência/duplicidade (antes de qualquer await de pagamento).
-      if (!paymentSuccess && !ProviderPaymentGuard.tryAcquire(guardKey)) {
-        broLog('🛡️ [AdminPay] Pagamento já em andamento/concluído — abortando');
-        if (mounted) setState(() => _isAdminPaying = false);
-        return;
-      }
-
-      if (paymentSuccess) {
-        // Já liquidado por tentativa anterior — pula o loop de pagamento.
-      } else if (!breezProvider.isInitialized) {
-        paymentError = 'Carteira não inicializada. Abra sua carteira primeiro.';
+      if (!mounted) return;
+      if (!pago) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Pagamento ainda não confirmado. Não envie novamente. Aguarde a verificação da carteira.'),
+        ));
       } else {
-        // Registra o hash do invoice ANTES de pagar (cobre pending/timeout).
-        try {
-          final decoded = await breezProvider.decodeInvoice(providerInvoice);
-          final h = (decoded?['success'] == true)
-              ? (decoded?['invoice']?['paymentHash'] as String?)
-              : null;
-          if (h != null && h.isNotEmpty) {
-            await ProviderPaymentGuard.recordAttempt(guardKey, h);
-          }
-        } catch (_) {}
-        for (int attempt = 1; attempt <= 3; attempt++) {
-          try {
-            Map<String, dynamic>? payResult;
-            String usedBackend = 'none';
-
-            if (breezProvider.isInitialized) {
-              broLog('⚡ [AdminPay] Tentativa $attempt/3: Pagando via Spark...');
-              payResult = await breezProvider.payInvoice(providerInvoice).timeout(
-                const Duration(seconds: 30),
-                onTimeout: () => {'success': false, 'error': 'timeout'},
-              );
-              usedBackend = 'Spark';
-            }
-
-            if (payResult != null && payResult['success'] == true) {
-              broLog('✅ [AdminPay] Pago com sucesso via $usedBackend na tentativa $attempt!');
-              paymentSuccess = true;
-              paidHash = payResult['payment']?['paymentHash']?.toString();
-              break;
-            } else {
-              paymentError = payResult?['error']?.toString() ?? 'Falha desconhecida';
-              broLog('⚠️ [AdminPay] Tentativa $attempt falhou: $paymentError');
-            }
-          } catch (e) {
-            paymentError = e.toString();
-            broLog('⚠️ [AdminPay] Tentativa $attempt erro: $paymentError');
-          }
-          if (attempt < 3) await Future.delayed(const Duration(seconds: 2));
-        }
-      }
-
-      if (!mounted) {
-        // Não vazar o lock de sessão se a tela sumiu no meio.
-        if (!ProviderPaymentGuard.isPaid(guardKey)) {
-          ProviderPaymentGuard.release(guardKey);
-        }
-        return;
-      }
-      if (!paymentSuccess) {
-        broLog('❌ [AdminPay] Pagamento FALHOU: $paymentError');
-        // Libera o lock para permitir nova tentativa legítima (falha real).
-        ProviderPaymentGuard.release(guardKey);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('❌ Pagamento falhou: $paymentError'),
-              backgroundColor: Colors.red,
-              duration: const Duration(seconds: 6),
-            ),
-          );
-        }
-      } else {
-        // Bloqueio ABSOLUTO e persistente: provedor pago por esta ordem.
-        await ProviderPaymentGuard.markPaid(guardKey, paymentHash: paidHash);
         // 3. Gerar invoice de reembolso para o admin receber do usuário
         String? adminReimbursementInvoice;
         final satsAmount = int.tryParse(amountSats?.toString() ?? '') ?? 0;
@@ -2934,21 +2910,20 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
       }
     } catch (e) {
       broLog('❌ [AdminPay] Erro geral: $e');
-      // Se não chegou a marcar como pago, libera o lock para retry legítimo.
-      if (!ProviderPaymentGuard.isPaid('admin:$orderId')) {
-        ProviderPaymentGuard.release('admin:$orderId');
-      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Erro: $e'), backgroundColor: Colors.red),
         );
       }
+    } finally {
+      ProviderPaymentGuard.release(guardKey);
     }
 
     if (mounted) setState(() => _isAdminPaying = false);
   }
 
-  Future<void> _executeResolution(String resolution, String message) async {
+  Future<void> _executeResolution(String resolution, String message,
+      {bool semCulpado = false}) async {
     setState(() => _isLoading = true);
     
     try {
@@ -3008,17 +2983,31 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
           notes: message,
           userPubkey: userPubkey,
           providerId: _effectiveProviderId, // v648: canônico recebe os fundos
+          semCulpado: semCulpado,
         ).timeout(const Duration(seconds: 20), onTimeout: () => false);
       } catch (e) {
         broLog('⚠️ publishDisputeResolution timeout/erro: $e');
       }
       
       // 2. Atualizar status da ordem localmente E publicar no Nostr
-      final newStatus = resolution == 'resolved_user' ? 'cancelled' : 'completed';
+        // v935 [REVERTIDO da v893]: o status volta a seguir o desfecho.
+        //
+        // A v893 fixava 'disputed' nos dois desfechos para corrigir o rotulo
+        // "CANCELLED" no historico do provedor. Mas 'completed' era o gatilho
+        // do pagamento automatico ao provedor vencedor (disputePaymentPending)
+        // e o sync local converte resolved_provider -> 'completed' /
+        // resolved_user -> 'cancelled'. Publicar 'disputed' criava divergencia
+        // entre relay e app (mesma classe do loop zumbi v810-v812).
+        //
+        // O rotulo "Resolvida por mediacao" vem de resolutionOutcome na UI.
+        final resolutionOutcome = resolution; // resolved_user | resolved_provider
+        final newStatus = resolutionOutcome == 'resolved_provider'
+            ? 'completed'
+            : 'cancelled';
       try {
         // Primeiro: atualizar local
         orderProvider.updateOrderStatusLocalOnly(orderId: orderId, status: newStatus);
-        broLog('✅ Status local da ordem atualizado para $newStatus');
+        broLog('✅ Status local da ordem atualizado para $newStatus (desfecho: $resolutionOutcome)');
         
         // Segundo: publicar status update no Nostr (kind 30080) para a outra parte receber
         try {
@@ -3044,12 +3033,22 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
       
       // 3. Persistir resolução localmente (não depende do relay)
       await StorageService().markDisputeResolved(orderId, resolution);
+      // v1004: fechar também o registro LOCAL da disputa (existe quando este
+      // aparelho abriu a disputa). Sem isso ele reaparecia como "Aberta" na
+
+      try {
+        await DisputeService().fecharResolvidas({orderId: resolution});
+      } catch (e) {
+        broLog('⚠️ v1004: falha ao fechar a disputa local: $e');
+      }
+      _rascunhosResolucao.remove(orderId);
       
       // 4. Atualizar UI IMEDIATAMENTE — não esperar notificações
       if (mounted) {
         setState(() {
           _isResolved = true;
           _resolvedDirection = resolution;
+          _resolvedSemCulpado = semCulpado;
           _isLoading = false;
         });
         
@@ -3067,7 +3066,7 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
       // 5. Enviar notificações em background (fire-and-forget, não trava a UI)
       final resolutionMsg = '⚖️ RESOLUÇÃO DA DISPUTA\n\n'
         'Ordem: ${orderId.length > 8 ? orderId.substring(0, 8) : orderId}...\n'
-        'Decisão: ${resolution == 'resolved_user' ? 'A favor do USUÁRIO' : 'A favor do PROVEDOR'}\n\n'
+        'Decisão: ${semCulpado ? 'Ordem cancelada SEM CULPADO (ninguém é marcado como perdedor)' : resolution == 'resolved_user' ? 'A favor do USUÁRIO' : 'A favor do PROVEDOR'}\n\n'
         '$message\n\n'
         'Status atualizado para: ${newStatus == 'cancelled' ? 'Cancelada' : 'Concluída'}';
       
@@ -3140,7 +3139,12 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
   
   /// Dialog para enviar mensagem do mediador (sem resolver a disputa)
   void _showSendMessageDialog(String target) {
-    final messageController = TextEditingController();
+    // v1004: rascunho sobrevive se o diálogo fechar sem querer.
+    final chaveRascunho = '$orderId|$target';
+    final messageController =
+        TextEditingController(text: _rascunhosResolucao[chaveRascunho] ?? '');
+    messageController.addListener(
+        () => _rascunhosResolucao[chaveRascunho] = messageController.text);
     String targetLabel;
     Color targetColor;
     
@@ -3157,6 +3161,7 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
     
     showDialog(
       context: context,
+      barrierDismissible: false, // v1004: toque fora não apaga o texto
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1A1A2E),
         title: Row(
@@ -3296,6 +3301,7 @@ class _DisputeDetailScreenState extends State<DisputeDetailScreen> {
               }
               
               if (mounted) {
+                if (success) _rascunhosResolucao.remove(chaveRascunho);
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
                     content: Text(success ? '✅ Mensagem enviada!' : '❌ Erro ao enviar'),

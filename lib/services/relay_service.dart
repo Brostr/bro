@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import '../config.dart';
 import 'storage_service.dart';
 
 /// Gerenciador de Relays Nostr
@@ -15,15 +16,8 @@ class RelayService extends ChangeNotifier {
   final Map<String, bool> _relayStatus = {};
   final _storage = StorageService();
 
-  // Relays padrão populares
-  static const List<String> defaultRelays = [
-    'wss://relay.damus.io',
-    'wss://relay.nostr.band',
-    'wss://nos.lol',
-    'wss://relay.snort.social',
-    'wss://nostr.wine',
-    'wss://relay.primal.net',
-  ];
+  // Relays padrão populares (fonte única: AppConfig.defaultRelays)
+  static List<String> get defaultRelays => AppConfig.defaultRelays;
 
   // Relays pagos (mais privacidade)
   static const List<String> paidRelays = [
@@ -35,15 +29,7 @@ class RelayService extends ChangeNotifier {
   // gestão mostrava só a lista legada (que nenhuma ordem usa) — a Carol
   // via damus/nos.lol "conectados" enquanto o app operava em apexcord/fly.
   // Espelhado de nostr_order_service.dart L184 (manter em sincronia).
-  static const List<String> orderRelays = [
-    'wss://apexcord.duckdns.org',
-    'wss://bro-relay2.fly.dev',
-    'wss://relay.primal.net',
-    // v799: damus/nos.lol de volta (vide NostrOrderService._relays — alcance
-    // de relay é por-rede; remover zerou o quórum no celular da Carol, 15/11).
-    'wss://relay.damus.io',
-    'wss://nos.lol',
-  ];
+  static List<String> get orderRelays => AppConfig.orderRelays;
 
   // v791: status de conectividade dos relays de ordens (probe real).
   final Map<String, bool> _orderRelayStatus = {};
@@ -62,7 +48,21 @@ class RelayService extends ChangeNotifier {
   /// subscrição, então contavam como MORTOS (falso-negativo) e o fail-closed
   /// bloqueava aceites com rede perfeitamente boa. Timeout 5s→3s: o probe é
   /// paralelo, o wall time do aceite não pode pagar 5s de relay morto.
+  /// v983 [DINHEIRO]: hook de teste - quando nao-nulo, substitui o probe
+  /// real. Producao nunca seta. Sem isto o teste do fail-closed do v791
+  /// precisaria de rede de verdade.
+  @visibleForTesting
+  static Future<Map<String, bool>> Function()? probeOrderRelaysOverride;
+
   Future<Map<String, bool>> probeOrderRelays({Duration timeout = const Duration(seconds: 3)}) async {
+    final override = probeOrderRelaysOverride;
+    if (override != null) {
+      final r = await override();
+      _orderRelayStatus
+        ..clear()
+        ..addAll(r);
+      return Map.unmodifiable(_orderRelayStatus);
+    }
     _orderRelayStatus.clear();
     await Future.wait(orderRelays.map((url) async {
       WebSocketChannel? channel;

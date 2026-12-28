@@ -22,6 +22,68 @@
   final String? paymentHash; // Hash da invoice Lightning para verificação de pagamento
   final String? invoice; // Invoice BOLT11 gerada para esta ordem
 
+  // Somente recibo local: não entra em metadata, toJson, sync nem cobrança.
+  final String? _receiptLink;
+
+  // Somente criação local ou restauração do armazenamento da própria conta.
+  // '' = Automático resolvido na criação. null = origem desconhecida.
+  final String? localCoordinatorPubkey;
+
+  Order retainingLocalCoordinator(Iterable<Order> copies, String? activeUser) {
+    if (id.isEmpty || activeUser == null || activeUser.isEmpty ||
+        userPubkey != activeUser) {
+      return this;
+    }
+    final keys = <String>{
+      if (localCoordinatorPubkey != null) localCoordinatorPubkey!,
+      for (final other in copies)
+        if (other.id == id && other.userPubkey == activeUser &&
+            other.localCoordinatorPubkey != null)
+          other.localCoordinatorPubkey!,
+    };
+    if (keys.isEmpty) return this;
+    // A marca de conflito não é chave homologada. Uma mesclagem posterior
+    // também não pode escolher arbitrariamente uma das versões.
+    final key = keys.length == 1 ? keys.single : 'conflict';
+    return key == localCoordinatorPubkey ? this : copyWith(localCoordinator: key);
+  }
+  static final _feeHashFormat = RegExp(r'^[0-9a-fA-F]{64}$');
+  // v1012 (C61i): Spark nativo usa payment.id (UUID canônico) como paymentHash.
+  // Preserva o id exato (sem normalizar caixa); nulo/zero e lixo ficam fora.
+  static final _nativeIdFormat = RegExp(
+      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+  static final _nilNativeId = RegExp(r'^[0-]+$');
+  static String? validReceiptLink(Object? value) {
+    if (value is! String) return null;
+    if (_feeHashFormat.hasMatch(value)) return value.toLowerCase();
+    if (_nativeIdFormat.hasMatch(value) &&
+        !_nilNativeId.hasMatch(value.replaceAll('-', ''))) {
+      return value;
+    }
+    return null;
+  }
+
+  // Uma atualização parcial não invalida a prova anterior. Em caso de
+  // conflito, não escolher uma das duas saídas para esconder na lista.
+  Object? get feeReferenceForReceipt {
+    final current = metadata?['feePaymentHash'];
+    if (_receiptLink == null) return current;
+    if (current == null || current == '') return _receiptLink;
+    return validReceiptLink(current) == _receiptLink ? _receiptLink : null;
+  }
+
+  String? _linkForSameOrder(String nextId, String? nextOwner) {
+    if (id.isEmpty || id != nextId || nextOwner == null ||
+        nextOwner.isEmpty || nextOwner != userPubkey) return null;
+    return _receiptLink ?? validReceiptLink(metadata?['feePaymentHash']);
+  }
+
+  Order retainingLocalReceiptOf(Order previous, String? activeUser) {
+    if (activeUser == null || activeUser != userPubkey) return this;
+    final link = previous._linkForSameOrder(id, userPubkey);
+    return link == null ? this : copyWith(localReceiptLink: link);
+  }
+
   Order({
     required this.id,
     this.eventId,
@@ -43,9 +105,11 @@
     this.metadata,
     this.paymentHash,
     this.invoice,
-  });
+    String? localReceiptLink,
+    this.localCoordinatorPubkey,
+  }) : _receiptLink = validReceiptLink(localReceiptLink);
 
-  factory Order.fromJson(Map<String, dynamic> json) {
+  factory Order.fromJson(Map<String, dynamic> json, {bool fromDisk = false}) {
     return Order(
       id: json['id'] ?? json['orderId'] ?? '',
       eventId: json['eventId'],
@@ -73,7 +137,53 @@
       metadata: json['metadata'],
       paymentHash: json['paymentHash'],
       invoice: json['invoice'],
+      localReceiptLink: fromDisk ? validReceiptLink(json['_localReceiptFee']) : null,
+      localCoordinatorPubkey: fromDisk && json['_localCoordinator'] is String
+          ? json['_localCoordinator'] as String : null,
     );
+  }
+
+  /// v983 [PERF]: variante de `toJson` SO para o disco.
+  ///
+  /// ## Por que separado
+  ///
+  /// O auditor provou que cortar as copias dentro de `toJson()` quebrou as
+  /// TELAS: `getOrder()` devolve `toJson()`, e a tela de detalhe do provedor
+  /// usa `metadata['paymentProof']`. Sem ele, o comprovante passava a
+  /// depender da rede mesmo estando salvo no celular.
+  ///
+  /// Aqui o corte e so do que vai para o arquivo. `toJson()` continua
+  /// completo para a UI.
+  Map<String, dynamic> toJsonParaDisco() {
+    final base = toJson();
+    if (localCoordinatorPubkey != null) {
+      base['_localCoordinator'] = localCoordinatorPubkey;
+    }
+    if (_receiptLink != null &&
+        _receiptLink != validReceiptLink(metadata?['feePaymentHash'])) {
+      base['_localReceiptFee'] = _receiptLink;
+    }
+    final m = base['metadata'];
+    if (m is Map) {
+      base['metadata'] = _metadataParaDisco(Map<String, dynamic>.from(m));
+    }
+    return base;
+  }
+
+  /// v983 [PERF]: metadata sem as copias redundantes do comprovante.
+  ///
+  /// Mantem `proofImage` (texto claro, o que a UI usa) e remove
+  /// `proofImage_nip44` / `paymentProof` QUANDO o texto claro existe.
+  /// Se so houver o ciphertext, ele fica (senao o comprovante sumiria).
+  static Map<String, dynamic> _metadataParaDisco(Map<String, dynamic> m) {
+    final temClaro = m['proofImage'] is String &&
+        (m['proofImage'] as String).isNotEmpty &&
+        !(m['proofImage'] as String).startsWith('[encrypted:');
+    if (!temClaro) return m;
+    final out = Map<String, dynamic>.from(m);
+    out.remove('proofImage_nip44');
+    out.remove('paymentProof');
+    return out;
   }
 
   Map<String, dynamic> toJson() {
@@ -122,6 +232,8 @@
     Map<String, dynamic>? metadata,
     String? paymentHash,
     String? invoice,
+    String? localReceiptLink,
+    String? localCoordinator,
   }) {
     return Order(
       id: id ?? this.id,
@@ -144,6 +256,11 @@
       metadata: metadata ?? this.metadata,
       paymentHash: paymentHash ?? this.paymentHash,
       invoice: invoice ?? this.invoice,
+      localReceiptLink: localReceiptLink ??
+          _linkForSameOrder(id ?? this.id, userPubkey ?? this.userPubkey),
+      localCoordinatorPubkey: (id ?? this.id) == this.id &&
+              (userPubkey ?? this.userPubkey) == this.userPubkey
+          ? localCoordinator ?? localCoordinatorPubkey : null,
     );
   }
 

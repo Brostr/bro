@@ -16,6 +16,8 @@ let initDone = false; // SECURITY v445: Prevent double-init
 // Persisted to disk so tokens survive server restarts
 const tokenStore = new Map();
 const MAX_TOKENS = 10000; // Prevent memory exhaustion
+// iOS usa 2.000.000.000 + segundos desde 28/09/2026 (codemagic v826); Android ~1000.
+const MAX_APP_BUILD = 10000000000;
 const TOKEN_FILE = process.env.NODE_ENV === 'production' 
   ? '/data/push_tokens.json' 
   : path.join(__dirname, '..', 'data', 'push_tokens.json');
@@ -173,7 +175,7 @@ function registerToken(pubkey, fcmToken, providerEnabled, appBuild) {
   // v576: track app build. Older clients (pre-v576) won't send this and we
   // explicitly store undefined so we can distinguish "never seen" from
   // "explicitly old".
-  const finalAppBuild = (typeof appBuild === 'number' && appBuild > 0 && appBuild < 100000)
+  const finalAppBuild = (typeof appBuild === 'number' && appBuild > 0 && appBuild < MAX_APP_BUILD)
     ? appBuild
     : (previous ? previous.appBuild : undefined);
 
@@ -486,10 +488,9 @@ function hasToken(pubkey) {
 }
 
 /**
- * v576: Send an "update your app" push if the registered build is below
- * `minBuild`. Throttled to 1 nudge per 24h per pubkey via a persisted
- * timestamp on the token entry, so users don't get nagged on every
- * 1h token re-registration cycle.
+ * v576: Send an "update your app" push if the registered build is outdated.
+ * Throttled per pubkey via a persisted timestamp on the token entry, so users
+ * don't get nagged on every 1h token re-registration cycle.
  *
  * Returns true if a nudge was actually sent, false otherwise.
  *
@@ -497,17 +498,31 @@ function hasToken(pubkey) {
  * the app is killed. Data field carries the type so the app can deep-link
  * to the update screen if needed.
  */
-async function maybeNudgeForUpdate(pubkey, minBuild) {
+// Subir junto com cada versão pública (ou via env, sem deploy).
+const MIN_ANDROID_BUILD = Number(process.env.UPDATE_MIN_ANDROID_BUILD) || 992;
+// Última versão publicada no Zapstore (04/11): acima dela o usuário de lá não tem para onde atualizar.
+const MIN_ZAPSTORE_BUILD = Number(process.env.UPDATE_MIN_ZAPSTORE_BUILD) || 693;
+const MIN_IOS_BUILD = Number(process.env.UPDATE_MIN_IOS_BUILD) || 2006019185;
+
+const NUDGE_INTERVAL_MS = 2 * 24 * 60 * 60 * 1000;
+
+function buildDesatualizado(build) {
+  if (typeof build !== 'number') return true; // sem build = app antigo
+  if (build >= 2000000000) return build < MIN_IOS_BUILD;
+  if (build >= 1000000000) return true; // iOS antes do v826 (timestamp)
+  // APK arm64 do Zapstore: --split-per-abi soma 2000 ao build.
+  if (build >= 2000) return build - 2000 < MIN_ZAPSTORE_BUILD;
+  return build < MIN_ANDROID_BUILD;
+}
+
+async function maybeNudgeForUpdate(pubkey) {
   const entry = tokenStore.get(pubkey);
   if (!entry) return false;
 
-  // Build is sufficient → no nudge
-  if (typeof entry.appBuild === 'number' && entry.appBuild >= minBuild) {
+  if (!buildDesatualizado(entry.appBuild)) {
     return false;
   }
 
-  // Throttle: 1 nudge per 24h per pubkey
-  const NUDGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
   const lastNudge = entry.lastUpdateNudgeAt || 0;
   if (Date.now() - lastNudge < NUDGE_INTERVAL_MS) {
     return false;
@@ -523,16 +538,16 @@ async function maybeNudgeForUpdate(pubkey, minBuild) {
     },
     {
       title: '🔄 Atualize o Bro',
-      body: 'Novas ordens podem não aparecer corretamente sem a versão mais recente. Toque para atualizar.',
+      body: 'Sua versão está desatualizada e pode causar falhas nas ordens. Atualize pela loja onde instalou o app.',
     },
   );
 
   if (ok) {
     entry.lastUpdateNudgeAt = Date.now();
     _saveTokens();
-    console.log(`[PUSH] Update nudge sent to ${pubkey.substring(0, 16)}... (build=${entry.appBuild ?? 'unknown'} < ${minBuild})`);
+    console.log(`[PUSH] Update nudge sent to ${pubkey.substring(0, 16)}... (build=${entry.appBuild ?? 'unknown'})`);
   }
   return ok;
 }
 
-module.exports = { init, registerToken, setProviderStatus, setProviderPaymentMethods, setProviderAcceptedCurrencies, sendPush, isEnabled, getTokenCount, getAllPubkeys, getProviderPubkeys, hasToken, maybeNudgeForUpdate };
+module.exports = { init, registerToken, setProviderStatus, setProviderPaymentMethods, setProviderAcceptedCurrencies, sendPush, isEnabled, getTokenCount, getAllPubkeys, getProviderPubkeys, hasToken, maybeNudgeForUpdate, buildDesatualizado, NUDGE_INTERVAL_MS, MAX_APP_BUILD };

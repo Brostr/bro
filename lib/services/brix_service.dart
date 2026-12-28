@@ -1,8 +1,9 @@
 import 'dart:convert';
-import 'package:crypto/crypto.dart' as crypto;
 import 'package:dio/dio.dart';
-import 'package:nostr/nostr.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'package:bro_app/services/nip98_signer.dart';
 import 'package:bro_app/services/storage_service.dart';
 
 class BrixService {
@@ -36,44 +37,33 @@ class BrixService {
   /// Create Options with NIP-98 signed Authorization header.
   /// v566: optional [body] adds NIP-98 `payload` tag = sha256(jsonEncode(body))
   /// to bind auth event to the request body (replay protection).
+  /// v1002: um evento novo por chamada (nonce) — ver `autorizacaoNip98`.
   Options _signedOptions(String path, String method,
       {String? pubkey, Object? body}) {
     final headers = <String, String>{};
     if (pubkey != null) headers['x-nostr-pubkey'] = pubkey;
     if (_privateKey != null) {
       try {
-        final url = '$_brixServerUrl$path';
-        final tags = <List<String>>[
-          ['u', url],
-          ['method', method],
-        ];
-        if (body != null) {
-          // Must match exactly what Dio sends. Dio uses jsonEncode for Map data.
-          final bodyJson = jsonEncode(body);
-          final hash = crypto.sha256.convert(utf8.encode(bodyJson)).toString();
-          tags.add(['payload', hash]);
-        }
-        final event = Event.from(
-          kind: 27235,
-          tags: tags,
-          content: '',
-          privkey: _privateKey!,
+        // Must match exactly what Dio sends. Dio uses jsonEncode for Map data.
+        headers['Authorization'] = autorizacaoNip98(
+          url: '$_brixServerUrl$path',
+          method: method,
+          privateKey: _privateKey!,
+          corpoJson: body == null ? null : jsonEncode(body),
         );
-        final eventMap = {
-          'id': event.id,
-          'pubkey': event.pubkey,
-          'created_at': event.createdAt,
-          'kind': event.kind,
-          'tags': event.tags,
-          'content': event.content,
-          'sig': event.sig,
-        };
-        headers['Authorization'] =
-            'Nostr ${base64Encode(utf8.encode(jsonEncode(eventMap)))}';
       } catch (_) {}
     }
     return Options(headers: headers);
   }
+
+  @visibleForTesting
+  void debugSetPrivateKeyForV1002(String? privateKey) =>
+      _privateKey = privateKey;
+
+  @visibleForTesting
+  Options debugSignedOptionsForV1002(String path, String method,
+          {Object? body}) =>
+      _signedOptions(path, method, body: body);
 
   /// Check if a username is available
   Future<BrixUsernameCheckResult> checkUsername(String username) async {
@@ -576,7 +566,15 @@ class BrixService {
   /// cada poll (log mostrava "attempt 98" num usuário sem BRIX).
   Future<bool?> registerPushToken(String fcmToken, String pubkey) async {
     try {
-      final body = {'fcm_token': fcmToken};
+      // v993: sem app_build o servidor bloqueia o aviso de resgate (gate v782).
+      int? appBuild;
+      try {
+        appBuild = int.tryParse((await PackageInfo.fromPlatform()).buildNumber);
+      } catch (_) {}
+      final body = {
+        'fcm_token': fcmToken,
+        if (appBuild != null) 'app_build': appBuild,
+      };
       final response = await _dio.post(
         '/brix/register-push',
         data: body,

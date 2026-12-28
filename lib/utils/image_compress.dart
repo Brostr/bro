@@ -57,3 +57,16 @@ String compressImageToBase64ForNip44(
   final tiny = img.copyResize(decoded, width: 200);
   return base64Encode(img.encodeJpg(tiny, quality: 15));
 }
+
+/// Teto por foto da oferta: os relays recusam mensagem acima de 256 KB
+
+/// mesmo evento.
+const int kMarketplacePhotoMaxBase64 = 60000;
+
+/// Fotos da oferta do marketplace em base64, cada uma dentro de
+/// [kMarketplacePhotoMaxBase64].
+List<String> fotosDaOfertaEmBase64(List<Uint8List> fotos) => [
+      for (final foto in fotos)
+        compressImageToBase64ForNip44(foto,
+            maxBase64Len: kMarketplacePhotoMaxBase64),
+    ];

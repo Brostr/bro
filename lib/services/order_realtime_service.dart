@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:nostr/nostr.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:bro_app/services/event_signature_cache.dart';
 import 'package:bro_app/services/log_utils.dart';
+import '../config.dart';
 
 /// Real-time Nostr WebSocket subscription for order events.
 /// Maintains persistent connections to relays and triggers callbacks
@@ -16,13 +19,8 @@ class OrderRealtimeService {
 
   // v793: espelha NostrOrderService._relays (ordens operam em apexcord/fly —
   // damus 521 e nos.lol instáveis deixaram o RT cego pros eventos nossos).
-  static const List<String> _relays = [
-    'wss://apexcord.duckdns.org',
-    'wss://bro-relay2.fly.dev',
-    'wss://relay.primal.net',
-    'wss://relay.damus.io',
-    'wss://nos.lol',
-  ];
+  // Fonte única: AppConfig.orderRelays (em TEST_ENV vira só o relay local).
+  static List<String> get _relays => AppConfig.orderRelays;
 
   final Map<String, WebSocketChannel> _connections = {};
   final Set<String> _processedEventIds = {};
@@ -37,6 +35,13 @@ class OrderRealtimeService {
   // Callback when a new order event arrives — triggers sync
   void Function()? onOrderEvent;
 
+  /// v983 [P5]: callback de ORDEM NOVA (kind 30078) de outro usuário.
+  ///
+  /// Recebe o evento cru. O provider valida (não é minha, valor > 0, não
+  /// está na blocklist) e insere direto na lista de Disponíveis — sem
+  /// disparar o sync completo, que leva 40–50 s.
+  void Function(Map<String, dynamic> event)? onNewOrderEvent;
+
   // v552: Callback when an order_update FCM push arrives.
   // Carries the orderId + subtype so the OrderProvider can mark the order
   // as "syncing" with an expected target status, allowing the UI to show
@@ -44,9 +49,79 @@ class OrderRealtimeService {
   void Function(String orderId, String subtype)? onOrderPush;
 
   // Nostr event kinds for orders
+  static const int _kindOrder = 30078;
   static const int _kindAccept = 30079;
   static const int _kindPaymentProof = 30080;
   static const int _kindComplete = 30081;
+
+  /// v983 [P5]: assinar ordens NOVAS (kind 30078) de outros usuários.
+  ///
+  /// Ligado só quando o modo Bro está ativo — quem não é provedor não
+  /// precisa receber todas as ordens do mundo. Sem isto, ordem nova só
+  /// aparecia no próximo poll (40–50 s) e o provedor perdia a corrida.
+  bool watchNewOrders = false;
+
+  /// v983 [P5]: backoff exponencial por relay morto.
+  ///
+  /// Antes o `_checkReconnect` tentava reconectar a nos.lol a cada 30 s,
+  /// para sempre (45 reconexões medidas no log). Agora cada relay tem o seu
+  /// contador de falhas e o intervalo dobra até 10 min.
+  final Map<String, int> _reconnectFailures = {};
+  final Map<String, DateTime> _nextReconnectAt = {};
+  static const Duration _maxReconnectBackoff = Duration(minutes: 10);
+
+  /// v983 [RT]: expoe o estado do backoff para teste.
+  @visibleForTesting
+  int debugReconnectFailuresForV983(String relay) =>
+      _reconnectFailures[relay] ?? 0;
+
+  @visibleForTesting
+  DateTime? debugNextReconnectForV983(String relay) => _nextReconnectAt[relay];
+
+  @visibleForTesting
+  void debugResetBackoffForV983() {
+    _reconnectFailures.clear();
+    _nextReconnectAt.clear();
+  }
+
+  @visibleForTesting
+  void debugCheckReconnectForV983() => _checkReconnect();
+
+  @visibleForTesting
+  void debugHandleMessageForV983(String relay, dynamic message) =>
+      _handleMessage(relay, message);
+
+  @visibleForTesting
+  void debugSetRunningForV983(String pubkey) {
+    _pubkey = pubkey;
+    _isRunning = true;
+  }
+
+  @visibleForTesting
+  void debugClearConnectionsForV983() => _connections.clear();
+
+  /// v983: simula uma falha de conexao (o `onError` do stream).
+  @visibleForTesting
+  void debugSimulateFailureForV983(String relay) {
+    _connections.remove(relay);
+  }
+
+  /// v983 [P5]: liga/desliga a assinatura de ordens novas.
+  void setWatchNewOrders(bool value) {
+    if (watchNewOrders == value) return;
+    watchNewOrders = value;
+    broLog('[RT] watchNewOrders = $value');
+    // Reassinar para aplicar/remover o filtro 3.
+    if (_isRunning) {
+      for (final url in _connections.keys.toList()) {
+        try { _connections[url]?.sink.close(); } catch (_) {}
+        _connections.remove(url);
+      }
+      for (final url in _relays) {
+        _connectAndSubscribe(url);
+      }
+    }
+  }
 
   /// Start listening for real-time order events
   void start(String pubkey, {void Function()? onEvent}) {
@@ -146,6 +221,26 @@ class OrderRealtimeService {
 
       channel.sink.add(jsonEncode(['REQ', '${subId}_1', filter1]));
       channel.sink.add(jsonEncode(['REQ', '${subId}_2', filter2]));
+
+      // v983 [P5]: Filter 3 — ORDENS NOVAS de outros usuários.
+      //
+      // ## O que o auditor mediu
+      //
+      // O [RT] assinava só `#p`/`authors` = eu. Ordem nova (kind 30078) de
+      // outro usuário NÃO chegava em tempo real — só no próximo ciclo de
+      // poll (40–50 s, porque a lista esperava o histórico do provedor).
+
+      //
+      // Só assina quando o modo Bro está ativo: quem não é provedor não
+      // precisa receber todas as ordens do mundo.
+      if (watchNewOrders) {
+        final filter3 = {
+          'kinds': [_kindOrder],
+          '#t': ['bro-order'],
+          'since': now - 60,
+        };
+        channel.sink.add(jsonEncode(['REQ', '${subId}_3', filter3]));
+      }
     } catch (e) {
       broLog('[RT] Failed to connect to $url: $e');
     }
@@ -157,6 +252,15 @@ class OrderRealtimeService {
       if (data is! List || data.isEmpty) return;
 
       final type = data[0];
+
+      // v983 [RT]: o relay PROVOU que esta vivo (mandou algo). So aqui o
+      // backoff dele zera - antes o `_checkReconnect` zerava a cada 30 s
+      // enquanto a conexao que ia falhar ainda estava na lista, e o
+      // contador nunca subia (91 reconexoes em 5,6 h, sempre "tentativa 1").
+      if (type == 'EVENT' || type == 'EOSE' || type == 'OK' || type == 'NOTICE') {
+        _reconnectFailures.remove(relayUrl);
+        _nextReconnectAt.remove(relayUrl);
+      }
 
       if (type == 'EVENT' && data.length >= 3) {
         // Rate limit: max events per second to prevent relay flooding
@@ -188,10 +292,9 @@ class OrderRealtimeService {
         final isRecentEvent = eventAge < 600; // 10 minutes
 
         // Verify event signature
-        try {
-          Event.fromJson(eventData, verify: true);
-        } catch (e) {
-          broLog('[RT] REJECTED event with invalid signature: $e');
+        // v983 [P1]: via cache — id recalculado, Schnorr só 1x por par.
+        if (!EventSignatureCache.instance.verify(eventData)) {
+          broLog('[RT] REJECTED event with invalid signature');
           return;
         }
 
@@ -208,6 +311,19 @@ class OrderRealtimeService {
 
         final kind = eventData['kind'] as int?;
         broLog('[RT] New order event from $relayUrl: kind=$kind type=$eventType orderId=${orderId?.substring(0, 8) ?? "?"} age=${eventAge}s');
+
+        // v983 [P5]: ORDEM NOVA (kind 30078) de outro usuário.
+        //
+        // Antes o [RT] só assinava `#p`/`authors` = eu, então ordem nova só
+        // aparecia no próximo poll (40–50 s). Aqui entregamos o evento cru
+        // para o provider inserir na lista na hora — SEM sync completo.
+        if (kind == _kindOrder) {
+          if (!isRecentEvent) return;
+          if (eventType != 'bro_order') return;
+          if (status != 'pending' && status != 'payment_received') return;
+          onNewOrderEvent?.call(eventData);
+          return;
+        }
 
         // Trigger sync callback (always — to update order data)
         onOrderEvent?.call();
@@ -304,11 +420,34 @@ class OrderRealtimeService {
   void _checkReconnect() {
     if (!_isRunning || _pubkey == null) return;
 
+    final now = DateTime.now();
     for (final url in _relays) {
-      if (!_connections.containsKey(url)) {
-        broLog('[RT] Reconnecting to $url');
-        _connectAndSubscribe(url);
+      if (_connections.containsKey(url)) {
+        // v983 [RT]: NAO zerar aqui.
+        //
+        // O auditor mediu 91 reconexoes em 5,6 h, sempre "tentativa 1": a
+        // conexao que vai falhar fica em `_connections` ate o `onError`
+        // chegar, entao este `continue` zerava o contador a cada ciclo de
+        // 30 s e o backoff nunca subia.
+        //
+        // O contador so zera quando o relay PROVA que esta vivo: mensagem
+        // recebida ou EOSE (ver `_handleMessage`).
+        continue;
       }
+
+      // v983 [P5]: backoff exponencial. Antes reconectava a nos.lol a cada
+      // 30 s para sempre (45 reconexões medidas no log). Agora 30 s, 1 min,
+      // 2 min, 4 min, 8 min, 10 min (teto).
+      final next = _nextReconnectAt[url];
+      if (next != null && now.isBefore(next)) continue;
+
+      final fails = (_reconnectFailures[url] ?? 0) + 1;
+      _reconnectFailures[url] = fails;
+      final backoffSec = (30 * (1 << (fails - 1).clamp(0, 5))).clamp(30, 600);
+      _nextReconnectAt[url] = now.add(Duration(seconds: backoffSec));
+
+      broLog('[RT] Reconnecting to $url (tentativa $fails, próxima em ${backoffSec}s)');
+      _connectAndSubscribe(url);
     }
   }
 }

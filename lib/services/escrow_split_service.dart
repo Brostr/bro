@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'dart:convert';
 import 'platform_wallet_service.dart';
 import 'platform_fee_service.dart';
+import 'secure_storage_factory.dart';
 
 /// Serviço de Escrow com Split Automático
 /// 
@@ -21,10 +22,7 @@ class EscrowSplitService {
   static const String _completedEscrowsKey = 'completed_escrows';
   
   // Armazenamento seguro para mnemonic
-  static const _secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-  );
+  static final _secureStorage = SecureStorageFactory.create();
   
   static final EscrowSplitService _instance = EscrowSplitService._();
   static EscrowSplitService get instance => _instance;

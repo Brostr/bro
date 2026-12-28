@@ -14,7 +14,7 @@ class Dispute {
   final String openedBy; // 'user' ou 'provider'
   final String reason;
   final String description;
-  final String status; // 'open', 'in_review', 'resolved_user', 'resolved_provider', 'cancelled'
+  final String status; // 'open', 'resolved_user', 'resolved_provider', 'cancelled'
   final DateTime createdAt;
   final DateTime? resolvedAt;
   final String? resolution;
@@ -52,7 +52,10 @@ class Dispute {
     openedBy: json['openedBy'],
     reason: json['reason'],
     description: json['description'],
-    status: json['status'] ?? 'open',
+    // v1004: 'in_review' (botão "Analisar" da admin) deixou de existir —
+    // disputa é aberta ou fechada. Registro antigo nesse estado volta a ser
+    // aberto.
+    status: (json['status'] == 'in_review' ? null : json['status']) ?? 'open',
     createdAt: DateTime.parse(json['createdAt']),
     resolvedAt: json['resolvedAt'] != null ? DateTime.parse(json['resolvedAt']) : null,
     resolution: json['resolution'],
@@ -351,11 +354,12 @@ class DisputeService {
 
   /// Listar disputas abertas
   List<Dispute> getOpenDisputes() {
-    return _disputes.where((d) => d.status == 'open' || d.status == 'in_review').toList();
+    return _disputes.where((d) => d.status == 'open').toList();
   }
 
   /// Atualizar status da disputa
   Future<void> updateDisputeStatus(String disputeId, String newStatus, {String? resolution, String? mediatorNotes}) async {
+    if (newStatus == 'in_review') return; // v1004: estado removido
     final index = _disputes.indexWhere((d) => d.id == disputeId);
     if (index != -1) {
       _disputes[index] = _disputes[index].copyWith(
@@ -378,8 +382,43 @@ class DisputeService {
   bool hasActiveDispute(String orderId) {
     return _disputes.any((d) => 
       d.orderId == orderId && 
-      (d.status == 'open' || d.status == 'in_review')
+      d.status == 'open'
     );
+  }
+
+  /// v1004: fecha o registro LOCAL das disputas cuja ordem já foi decidida.
+  ///
+  /// A tela de detalhe publica a resolução assinada, mas não mexia no
+  /// registro local (criado quando ESTE aparelho abriu a disputa). Depois da
+  /// resolução, a ordem saía da lista do Nostr e o registro velho aparecia
+
+  /// publicado nem pago.
+  ///
+  /// [resolucaoPorOrdem]: orderId -> resolução conhecida. Retorna quantos
+  /// registros foram fechados.
+  Future<int> fecharResolvidas(Map<String, String> resolucaoPorOrdem) async {
+    if (resolucaoPorOrdem.isEmpty) return 0;
+    int fechadas = 0;
+    for (var i = 0; i < _disputes.length; i++) {
+      final d = _disputes[i];
+      if (d.status != 'open') continue;
+      final res = resolucaoPorOrdem[d.orderId];
+      if (res == null) continue;
+      final status = (res == 'resolved_user' || res == 'resolved_provider')
+          ? res
+          : 'cancelled';
+      _disputes[i] = d.copyWith(
+        status: status,
+        resolvedAt: DateTime.now(),
+        resolution: 'Resolvida via Nostr',
+      );
+      fechadas++;
+    }
+    if (fechadas > 0) {
+      await _saveDisputes();
+      broLog('⚖️ v1004: $fechadas disputa(s) local(is) fechada(s) — ordem já decidida');
+    }
+    return fechadas;
   }
 
   /// v815d: FAXINA DE FANTASMAS (Carol, 16/11: disputa de outubro + setembro
@@ -395,7 +434,7 @@ class DisputeService {
     final cutoff = DateTime.now().subtract(const Duration(days: 30));
     int swept = 0;
     final stale = _disputes.where((d) =>
-        (d.status == 'open' || d.status == 'in_review') &&
+        d.status == 'open' &&
         d.createdAt.isBefore(cutoff)).toList();
     for (final d in stale) {
       try {

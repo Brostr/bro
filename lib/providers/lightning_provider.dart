@@ -108,6 +108,7 @@ class LightningProvider with ChangeNotifier {
     // que sobrevive à reinstalação. O PlatformFeeService usa isso para não re-pagar
     // uma taxa que já saiu, mesmo se o registro local foi perdido.
     PlatformFeeService.setWalletHistoryFetcher(() => _sparkProvider.getAllPayments());
+    PlatformFeeService.setInvoiceDecoder(_sparkProvider.decodeInvoice);
     broLog('💼 PlatformFeeService configurado para usar Spark');
   }
 

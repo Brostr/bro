@@ -9,6 +9,9 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'package:bro_app/utils/payment_proof.dart';
+import 'package:bro_app/services/reconciliacao_pagamento_provedor.dart';
+import 'package:bro_app/services/pagamento_provedor_da_ordem.dart';
 import 'package:provider/provider.dart';
 import 'package:breez_sdk_spark_flutter/breez_sdk_spark.dart' as spark;
 import 'package:path_provider/path_provider.dart';
@@ -78,6 +81,10 @@ final GlobalKey<NavigatorState> broNavigatorKey = GlobalKey<NavigatorState>();
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Isolate separado: o setPrefix do main() não vale aqui.
+  if (AppConfig.testEnv) {
+    SharedPreferences.setPrefix('flutter.test_');
+  }
   await Firebase.initializeApp();
   broLog('[FCM-BG] Background message: ${message.data}');
 
@@ -320,11 +327,21 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // AMBIENTE DE TESTE (Opção C): prefixo "test_" em TODAS as chaves de
+  // SharedPreferences. Precisa ser ANTES do primeiro getInstance() — o
+  // shared_preferences lança StateError se chamado depois.
+  // Em produção (TEST_ENV=false) o prefixo é o padrão "flutter.".
+  if (AppConfig.testEnv) {
+    SharedPreferences.setPrefix('flutter.test_');
+  }
+
   // Initialize Firebase (optional — app works without it, just no push notifications)
   String? fcmToken;
+  var firebaseReady = false;
   PushDiag.log('main: starting FCM init');
   try {
     await Firebase.initializeApp();
+    firebaseReady = true;
     PushDiag.log('main: Firebase.initializeApp OK');
     FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
     final messaging = FirebaseMessaging.instance;
@@ -413,12 +430,33 @@ void main() async {
   // Obter pubkey para o OrderProvider (antes de restaurar chaves)
   String? userPubkey;
 
+  // v983 [B5]: instancia criada no boot para ler o disco em paralelo.
+  OrderProvider? _bootOrderProvider;
+
   // Se já está logado, restaurar chaves Nostr
   if (isLoggedIn) {
     await _restoreNostrKeys(storage);
     userPubkey = await storage.getNostrPublicKey();
     broLog(
         '📦 Pubkey para OrderProvider: ${userPubkey?.substring(0, 16) ?? "null"}...');
+
+    // v983 [B5]: ler o DISCO aqui, junto com as chaves.
+    //
+    // Medido no build 985: a lista do disco aparecia aos 5,3 s (meta 2 s).
+    // A leitura so comecava depois de a Home montar e o login rodar. As
+    // chaves ja estao setadas neste ponto, que e o unico prerequisito
+    // (NIP-44 usa a privkey). Disparar aqui sobrepoe a leitura ao resto da
+    // inicializacao (Breez, FCM, taxas).
+    if (userPubkey != null && userPubkey.isNotEmpty) {
+      _bootOrderProvider = OrderProvider();
+      unawaited(_bootOrderProvider!
+          .loadOrdersForUser(userPubkey)
+          .timeout(const Duration(seconds: 30), onTimeout: () {
+        broLog('v983 [B5]: loadOrdersForUser (boot) estourou 30s');
+      }).catchError((Object e) {
+        broLog('v983 [B5]: loadOrdersForUser (boot) falhou: $e');
+      }));
+    }
 
     // Register FCM token with BRIX server for offline push notifications
     if (fcmToken != null && userPubkey != null) {
@@ -466,6 +504,10 @@ void main() async {
     }
 
     // Re-register when Firebase rotates the FCM token
+    // v1006: só registra os listeners se o Firebase inicializou. No build de
+    // teste (sem google-services.json) o initializeApp falha e
+    // FirebaseMessaging.instance lançava "No Firebase App '[DEFAULT]'".
+    if (firebaseReady) {
     FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
       broLog('[FCM] Token refreshed, re-registering...');
       // Reset relay service flags FIRST so next poll re-registers too
@@ -540,7 +582,14 @@ void main() async {
         // a transicao em order_status_screen e tente mostrar uma SEGUNDA
         // notificacao via NotificationService (foi o caso de "Comprovante
         // Recebido" + "Comprovante recebido" em iOS).
-        if (dedupKey != null) {
+        //
+        // v1009: SO fora do Android. No Android o sistema NAO exibe o payload
+        // FCM em foreground — quem exibe e o showGeneric abaixo, que faz o
+        // proprio dedup (marca a chave ao mostrar). Chamar markShown antes
+        // fazia o showGeneric ver a chave como duplicata e NUNCA exibir a
+
+        // antes do proprio markShown).
+        if (dedupKey != null && defaultTargetPlatform != TargetPlatform.android) {
           NotificationService().markShown(dedupKey);
         }
 
@@ -599,6 +648,7 @@ void main() async {
         }
       }
     });
+    } // if (firebaseReady)
 
     // v262: Iniciar background notifications (polling Nostr a cada 15min)
     await initBackgroundNotifications();
@@ -627,7 +677,8 @@ void main() async {
       isLoggedIn: isLoggedIn,
       userPubkey: userPubkey,
       hasSeenOnboarding: hasSeenOnboarding,
-      localeProvider: localeProvider));
+      localeProvider: localeProvider,
+      bootOrderProvider: _bootOrderProvider));
 }
 
 /// Retry an async action with exponential backoff (fire-and-forget safe)
@@ -756,12 +807,16 @@ class BroApp extends StatelessWidget {
   final bool hasSeenOnboarding;
   final LocaleProvider localeProvider;
 
+  /// v983 [B5]: instancia que ja leu o disco durante o boot.
+  final OrderProvider? bootOrderProvider;
+
   const BroApp(
       {Key? key,
       required this.isLoggedIn,
       this.userPubkey,
       required this.hasSeenOnboarding,
-      required this.localeProvider})
+      required this.localeProvider,
+      this.bootOrderProvider})
       : super(key: key);
 
   @override
@@ -788,7 +843,10 @@ class BroApp extends StatelessWidget {
         ),
         ChangeNotifierProvider(
           create: (_) {
-            final provider = OrderProvider();
+            // v983 [B5]: reaproveita a instancia que ja leu o disco no boot.
+            // Sem isso, a leitura comecava so aqui - depois de Breez, FCM e
+            // taxas - e a lista aparecia aos 5,3 s (meta 2 s).
+            final provider = bootOrderProvider ?? OrderProvider();
             provider.initialize(userPubkey: userPubkey); // Passar a pubkey!
             return provider;
           },
@@ -806,48 +864,6 @@ class BroApp extends StatelessWidget {
 
           // RECONCILIACAO AUTOMATICA: Conectar callback de pagamento ao OrderProvider
           final orderProvider = context.read<OrderProvider>();
-
-          // v820e: evidência de envio LIQUIDADO na carteira — 3 estados:
-          // true = pagou de verdade; false = verificado que NÃO há envio;
-          // null = incerteza (carteira não pronta/erro) → fail-closed.
-          // Declarada ANTES dos callbacks que a usam (Dart não içá funções
-          // locais declaradas depois).
-          Future<bool?> verifySettledProviderPayment(String oid) async {
-            try {
-              if (!breezProvider.isInitialized) return null;
-              final priorHash = ProviderPaymentGuard.attemptHashFor(oid);
-              if (priorHash != null && priorHash.isNotEmpty) {
-                try {
-                  final st = await breezProvider.checkPaymentStatus(priorHash);
-                  if (st['paid'] == true) return true;
-                } catch (_) {}
-              }
-              final List<Map<String, dynamic>> history;
-              try {
-                history = await breezProvider
-                    .listPayments()
-                    .timeout(const Duration(seconds: 15));
-              } catch (_) {
-                return null;
-              }
-              final shortId = oid.length > 8 ? oid.substring(0, 8) : oid;
-              return history.any((p) {
-                if (p['type'] != 'sent') return false;
-                final st = p['status']?.toString().toLowerCase() ?? '';
-                if (!st.contains('complete')) return false;
-                if (priorHash != null &&
-                    priorHash.isNotEmpty &&
-                    p['paymentHash'] == priorHash) {
-                  return true;
-                }
-                final desc = p['description']?.toString() ?? '';
-                return desc.contains(shortId);
-              });
-            } catch (_) {
-              return null;
-            }
-          }
-
           // v677: recuperar ordem cujo pagamento confirmou COM O APP FECHADO
           // (ex.: usuária saiu pra atender ligação no meio do pagamento).
           // Se a carteira ainda não subiu, o checker falha e tenta no próximo start.
@@ -870,6 +886,17 @@ class BroApp extends StatelessWidget {
               broLog('[RT] Modo Bro ativo — refresh da lista de disponíveis');
               orderProvider.fetchOrders(forProvider: true).catchError((_) {});
             }
+          };
+
+          // v983 [P5]: ordem NOVA chegou em tempo real (kind 30078).
+          //
+          // Antes o [RT] só assinava eventos das MINHAS ordens, então ordem
+
+          // corrida com o app aberto em Disponíveis.
+          //
+          // Aqui inserimos direto na lista, sem sync completo.
+          OrderRealtimeService().onNewOrderEvent = (event) {
+            orderProvider.onRealtimeNewOrder(event);
           };
 
           // v552: Connect FCM order_update push -> mark order as syncing
@@ -929,18 +956,48 @@ class BroApp extends StatelessWidget {
           };
 
           // v132: Callback para auto-pagamento de ordens liquidadas
-          orderProvider.onAutoPayLiquidation = (String orderId, order) async {
+          orderProvider.onAutoPayLiquidation = (String orderId, order) =>
+              ProviderPaymentGuard.exclusive(orderId, busy: false, run: () async {
             broLog(
                 '⚡ [AutoPay-Main] Auto-pagamento para ordem ${orderId.substring(0, 8)}');
 
-            // 🛡️ v634 ANTI GASTO-DUPLO: se o provedor JÁ foi pago (via confirmação
-            // manual ou auto-pagamento anterior), NÃO pagar de novo. Mesmo invoice.
-            if (ProviderPaymentGuard.isPaid(orderId)) {
-              broLog(
-                  '🛡️ [AutoPay-Main] Ordem ${orderId.substring(0, 8)} já teve o provedor PAGO — pulando (anti double-spend)');
+            // v970 [CRITICO]: RECONCILIAR ANTES do "ja pago -> pula".
+            //
+            // O auditor provou que a reconciliacao do v969 vinha DEPOIS deste
+            // guard, entao para ordem ja marcada como paga ela nunca rodava ?
+
+            // recebido, e nada reconsultava o hash.
+            //
+            // Agora: se existe hash de tentativa, consultar o estado real
+            // primeiro. So depois decidir.
+            // v971: helper UNICO de reconciliacao (testado com consultar falso).
+            final consultar = breezProvider.consultaDeEnvios();
+            final rec = await ProviderPaymentGuard.reconciliar(orderId, consultar);
+            if (rec == Reconciliacao.jaPago) {
+              final stRec = await consultar(
+                  ProviderPaymentGuard.attemptHashFor(orderId) ?? '');
+              // Redescobrir o pagamento ao provedor não prova que a taxa
+              // faltou. A leitura do histórico só recupera confirmações.
+              final preRec = stRec['preimage'] as String?;
+              if (preRec != null && preRec.isNotEmpty) {
+                orderProvider.updateOrderMetadataLocal(
+                    orderId, {'paymentPreimage': preRec});
+              }
+              unawaited(orderProvider
+                  .updateOrderStatus(
+                    orderId: orderId,
+                    status: 'completed',
+                    providerId: order.providerId,
+                    paymentProof: preRec,
+                  )
+                  .catchError((_) => false));
               return true;
             }
-
+            if (rec == Reconciliacao.esperar) {
+              broLog('[AutoPay-Main] tentativa anterior EM TRANSITO ou '
+                  'inconclusiva ? nao paga outra invoice');
+              return false;
+            }
             // Buscar providerInvoice do metadata ou Nostr
             String? providerInvoice;
             providerInvoice = order.metadata?['providerInvoice'] as String?;
@@ -964,8 +1021,15 @@ class BroApp extends StatelessWidget {
             }
 
             if (providerInvoice == null || providerInvoice.isEmpty) {
-              broLog(
-                  '❌ [AutoPay-Main] Sem providerInvoice para ${orderId.substring(0, 8)}');
+              // v1003: com o provedor e a idade no log. Ordem antiga cujos
+              // eventos sumiram dos relays só existe neste aparelho; sem isso
+
+
+              final prov = order.providerId ?? '';
+              broLog('❌ [AutoPay-Main] Sem providerInvoice para '
+                  '${orderId.substring(0, 8)} (provedor '
+                  '${prov.length >= 8 ? prov.substring(0, 8) : "?"}, criada em '
+                  '${order.createdAt.toIso8601String().substring(0, 10)})');
               return false;
             }
 
@@ -1040,7 +1104,8 @@ class BroApp extends StatelessWidget {
             final baseSats = (order.btcAmount * 100000000).round();
             final expectedWithFee =
                 baseSats + (baseSats * AppConfig.providerFeePercent).round();
-            final maxAllowed = (expectedWithFee * 1.03).ceil();
+            final maxAllowed =
+        (expectedWithFee * AppConfig.invoiceToleranceFactor).ceil();
             final minAllowed = (expectedWithFee * 0.97).floor();
             try {
               if (breezProvider.isInitialized) {
@@ -1113,134 +1178,44 @@ class BroApp extends StatelessWidget {
               return false;
             }
 
-            // Tentar pagar via Spark ou Liquid (3 tentativas)
-            for (int attempt = 1; attempt <= 3; attempt++) {
-              try {
-                Map<String, dynamic>? payResult;
-
-                if (breezProvider.isInitialized) {
-                  payResult = await breezProvider.payInvoice(providerInvoice!);
-                } else {
-                  broLog('⚠️ [AutoPay-Main] Nenhuma carteira inicializada');
-                  return false;
-                }
-
-                if (payResult != null && payResult['success'] == true) {
-                  broLog('✅ [AutoPay-Main] Pagamento OK na tentativa $attempt');
-                  // 🛡️ v634: travar a ordem de forma persistente (anti gasto-duplo)
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  // Pagar taxa da plataforma
-                  // v621: taxa da plataforma = 2% da BASE (order.btcAmount). Antes usava
-                  // metadata['amountSats'] que em fluxos wallet guardava o TOTAL (base+5%),
-                  // cobrando 2% do total (~2.1% da base) e deixando o comprador levemente
-                  // curto. Derivar da base garante comprador paga exatamente base+5%
-                  // (provider base+3% + plataforma 2%), com a plataforma absorvendo roteamento.
-                  final amountSats = (order.btcAmount * 100000000).round();
-                  if (AppConfig.isPlatformLightningAddressValid &&
-                      amountSats > 0) {
-                    await PlatformFeeService.sendPlatformFee(
-                      orderId: orderId,
-                      totalSats: amountSats,
-                      knownFeeHash:
-                          order.metadata?['feePaymentHash'] as String?,
-                    );
-                  }
-                  // v823a: atestar a entrega no relay (preimage = prova
-                  // verificável por qualquer um: sha256 == payment_hash)
-                  final preAuto = payResult['payment']?['preimage'] as String?;
-                  if (preAuto != null && preAuto.isNotEmpty) {
-                    orderProvider.updateOrderMetadataLocal(
-                        orderId, {'paymentPreimage': preAuto});
-                    unawaited(orderProvider
-                        .updateOrderStatus(
-                          orderId: orderId,
-                          status: 'completed',
-                          providerId: order.providerId,
-                          paymentProof: preAuto,
-                        )
-                        .catchError((_) => false));
-                  }
-                  return true;
-                }
-
-                // v515: Detect AlreadyExists → invoice was already paid, treat as success
-                final payError =
-                    payResult?['error']?.toString().toLowerCase() ?? '';
-                if (payError.contains('alreadyexists') ||
-                    payError.contains('already paid') ||
-                    payError.contains('already settled') ||
-                    payError.contains('preimage request already exists')) {
-                  // v820e: a string 'already paid' só vale com evidência de
-                  // envio LIQUIDADO (falso-positivo de pendente-pra-sempre).
-                  final evAuto = await verifySettledProviderPayment(orderId);
-                  if (evAuto == true) {
-                    broLog(
-                        '✅ [AutoPay-Main] Invoice já pago E liquidado (verificado)');
-                    await ProviderPaymentGuard.markPaid(orderId);
-                    final amountSats = (order.btcAmount * 100000000).round();
-                    if (AppConfig.isPlatformLightningAddressValid &&
-                        amountSats > 0) {
-                      await PlatformFeeService.sendPlatformFee(
-                        orderId: orderId,
-                        totalSats: amountSats,
-                        knownFeeHash:
-                            order.metadata?['feePaymentHash'] as String?,
-                      );
-                    }
-                    return true;
-                  }
-                  if (evAuto == false) {
-                    await ProviderPaymentGuard.clearPaid(orderId);
-                  }
-                  broLog(
-                      '⚠️ [AutoPay-Main] "já pago" sem evidência liquidada — próximo sync re-verifica');
-                  return false;
-                }
-
-                broLog(
-                    '⚠️ [AutoPay-Main] Tentativa $attempt falhou: ${payResult?['error']}');
-              } catch (e) {
-                final errStr = e.toString().toLowerCase();
-                if (errStr.contains('alreadyexists') ||
-                    errStr.contains('already paid') ||
-                    errStr.contains('preimage request already exists')) {
-                  // v820e: idem no caminho de exceção.
-                  final evAuto2 = await verifySettledProviderPayment(orderId);
-                  if (evAuto2 == true) {
-                    broLog(
-                        '✅ [AutoPay-Main] Invoice já pago E liquidado (exception, verificado)');
-                    await ProviderPaymentGuard.markPaid(orderId);
-                    final amountSats = (order.btcAmount * 100000000).round();
-                    if (AppConfig.isPlatformLightningAddressValid &&
-                        amountSats > 0) {
-                      await PlatformFeeService.sendPlatformFee(
-                        orderId: orderId,
-                        totalSats: amountSats,
-                        knownFeeHash:
-                            order.metadata?['feePaymentHash'] as String?,
-                      );
-                    }
-                    return true;
-                  }
-                  if (evAuto2 == false) {
-                    await ProviderPaymentGuard.clearPaid(orderId);
-                  }
-                  broLog(
-                      '⚠️ [AutoPay-Main] "já pago" (exception) sem evidência liquidada — próximo sync re-verifica');
-                  return false;
-                }
-                broLog('⚠️ [AutoPay-Main] Tentativa $attempt erro: $e');
-              }
-
-              if (attempt < 3) {
-                await Future.delayed(const Duration(seconds: 2));
-              }
+            final payResult = await breezProvider.enviarInvoiceDaOrdem(orderId, providerInvoice,
+                falhaConfirmada: rec == Reconciliacao.pagarDeNovo);
+            if (payResult == null || payResult['success'] != true) return false;
+            await ProviderPaymentGuard.markPaid(orderId);
+            // Pagar taxa da plataforma
+            // v621: taxa da plataforma = 2% da BASE (order.btcAmount). Antes usava
+            // metadata['amountSats'] que em fluxos wallet guardava o TOTAL (base+5%),
+            // cobrando 2% do total (~2.1% da base) e deixando o comprador levemente
+            // curto. Derivar da base garante comprador paga exatamente base+5%
+            // (provider base+3% + plataforma 2%), com a plataforma absorvendo roteamento.
+            final amountSats = (order.btcAmount * 100000000).round();
+            if (AppConfig.isPlatformLightningAddressValid &&
+                amountSats > 0) {
+              await PlatformFeeService.sendPlatformFee(
+                orderId: orderId,
+                feeOrder: order,
+                totalSats: amountSats,
+                knownFeeHash:
+                    order.metadata?['feePaymentHash'] as String?,
+              );
             }
-
-            broLog(
-                '❌ [AutoPay-Main] 3 tentativas falharam para ${orderId.substring(0, 8)}');
-            return false;
-          };
+            // v823a: atestar a entrega no relay (preimage = prova
+            // verificável por qualquer um: sha256 == payment_hash)
+            final preAuto = payResult['payment']?['preimage'] as String?;
+            if (preAuto != null && preAuto.isNotEmpty) {
+              orderProvider.updateOrderMetadataLocal(
+                  orderId, {'paymentPreimage': preAuto});
+              unawaited(orderProvider
+                  .updateOrderStatus(
+                    orderId: orderId,
+                    status: 'completed',
+                    providerId: order.providerId,
+                    paymentProof: preAuto,
+                  )
+                  .catchError((_) => false));
+            }
+            return true;
+          });
 
           // Callback para auto-pagamento EM BACKGROUND do reembolso de disputa
           // resolvida a favor do provedor (roda no sync, sem abrir a ordem).
@@ -1249,16 +1224,24 @@ class BroApp extends StatelessWidget {
           // valor > 0, não-expirado e um teto de sanidade (defesa contra chave
           // admin comprometida).
           orderProvider.onAutoPayDisputeReimbursement =
-              (String orderId, order) async {
+              (String orderId, order) =>
+              ProviderPaymentGuard.exclusive(orderId, busy: false, run: () async {
             broLog(
                 '⚡ [DisputeAutoPay-Main] Reembolso admin para ordem ${orderId.substring(0, 8)}');
-            // 🛡️ v634: o comprador paga NO MÁXIMO uma vez por ordem. Se já pagou
-            // (providerInvoice na confirmação/liquidação), NÃO pagar reembolso também.
-            if (ProviderPaymentGuard.isPaid(orderId)) {
-              broLog(
-                  '🛡️ [DisputeAutoPay-Main] Ordem ${orderId.substring(0, 8)} já paga — pulando reembolso (anti double-spend)');
+            // v971: reconciliar ANTES do "ja pago -> pula". Sem isso, uma
+            // tentativa em transito ficava marcada como paga para sempre.
+            final recReemb = await ProviderPaymentGuard.reconciliar(
+                orderId, breezProvider.consultaDeEnvios());
+            if (recReemb == Reconciliacao.jaPago) {
+              broLog('[DisputeAutoPay-Main] reembolso ja liquidado ? nao paga');
               return true;
             }
+            if (recReemb == Reconciliacao.esperar) {
+              broLog('[DisputeAutoPay-Main] reembolso EM TRANSITO ou '
+                  'inconclusivo ? nao paga outra invoice');
+              return false;
+            }
+
             final nostrService = NostrOrderService();
             String? adminInvoice;
             try {
@@ -1326,55 +1309,12 @@ class BroApp extends StatelessWidget {
               return false;
             }
 
-            for (int attempt = 1; attempt <= 3; attempt++) {
-              try {
-                Map<String, dynamic>? payResult;
-                if (breezProvider.isInitialized) {
-                  payResult = await breezProvider.payInvoice(adminInvoice);
-                } else {
-                  broLog(
-                      '⚠️ [DisputeAutoPay-Main] Nenhuma carteira inicializada');
-                  return false;
-                }
-                if (payResult != null && payResult['success'] == true) {
-                  broLog(
-                      '✅ [DisputeAutoPay-Main] Reembolso pago na tentativa $attempt');
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  return true;
-                }
-                final payError =
-                    payResult?['error']?.toString().toLowerCase() ?? '';
-                if (payError.contains('alreadyexists') ||
-                    payError.contains('already paid') ||
-                    payError.contains('already settled') ||
-                    payError.contains('preimage request already exists')) {
-                  broLog(
-                      '✅ [DisputeAutoPay-Main] Invoice já pago (AlreadyExists) — sucesso');
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  return true;
-                }
-                broLog(
-                    '⚠️ [DisputeAutoPay-Main] Tentativa $attempt falhou: ${payResult?['error']}');
-              } catch (e) {
-                final errStr = e.toString().toLowerCase();
-                if (errStr.contains('alreadyexists') ||
-                    errStr.contains('already paid') ||
-                    errStr.contains('preimage request already exists')) {
-                  broLog(
-                      '✅ [DisputeAutoPay-Main] Invoice já pago (AlreadyExists exception) — sucesso');
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  return true;
-                }
-                broLog('⚠️ [DisputeAutoPay-Main] Tentativa $attempt erro: $e');
-              }
-              if (attempt < 3) {
-                await Future.delayed(const Duration(seconds: 2));
-              }
-            }
-            broLog(
-                '❌ [DisputeAutoPay-Main] 3 tentativas falharam para ${orderId.substring(0, 8)}');
-            return false;
-          };
+            final payResult = await breezProvider.enviarInvoiceDaOrdem(orderId, adminInvoice,
+                falhaConfirmada: recReemb == Reconciliacao.pagarDeNovo);
+            if (payResult == null || payResult['success'] != true) return false;
+            await ProviderPaymentGuard.markPaid(orderId);
+            return true;
+          });
 
           // v801: AUTO-PAGAMENTO DO VENCEDOR pós-resolução de disputa (regra da
           // dona: sem botão). Quando a resolução resolved_provider chega via
@@ -1383,46 +1323,23 @@ class BroApp extends StatelessWidget {
           // SEGURANÇA: reusa os mesmos guards do fluxo manual — ProviderPaymentGuard
           // (v634, anti double-spend), validação de invoice (decode, expiry,
           // 0 sats, teto de sanidade) e idempotência via disputeProviderPaid.
-          orderProvider.onAutoPayDisputeWinner = (String orderId, order) async {
+          orderProvider.onAutoPayDisputeWinner = (String orderId, order) =>
+              ProviderPaymentGuard.exclusive(orderId, busy: false, run: () async {
             broLog(
                 '⚡ [WinnerAutoPay-Main] Pagamento do provedor pós-resolução para ${orderId.substring(0, 8)}');
-            // 🛡️ v634: se o provedor já foi pago (qualquer fluxo), NÃO pagar de novo.
-            if (ProviderPaymentGuard.isPaid(orderId)) {
-              // v820e: a flag precisa de evidência de envio liquidado — o
-              // falso-positivo (tentativa pendente-pra-sempre) bloquearia até
-              // o pagamento pós-mediação (caso 98bc3e84, 17/11). Verificado
-              // que NÃO há envio → limpa a flag e paga. Incerteza → pula
-              // (fail-closed, tenta no próximo sync).
-              final ev = await verifySettledProviderPayment(orderId);
-              if (ev == false) {
-                broLog(
-                    '⚠️ [WinnerAutoPay-Main] v820e: flag isPaid SEM evidência settled (verificado) — limpando e pagando o vencedor');
-                await ProviderPaymentGuard.clearPaid(orderId);
-              } else {
-                if (ev == null) {
-                  broLog(
-                      '🛡️ [WinnerAutoPay-Main] pagamento não verificável — mantendo pendente para retry');
-                  return false;
-                }
-                final amountSats = (order.btcAmount * 100000000).round();
-                if (AppConfig.isPlatformLightningAddressValid &&
-                    amountSats > 0) {
-                  final feePaid = await PlatformFeeService.sendPlatformFee(
-                    orderId: orderId,
-                    totalSats: amountSats,
-                    knownFeeHash: order.metadata?['feePaymentHash'] as String?,
-                  );
-                  if (!feePaid) {
-                    broLog(
-                        '⏳ [WinnerAutoPay-Main] provedor pago, mas taxa não confirmada — mantendo pendente para retry');
-                    return false;
-                  }
-                }
-                broLog(
-                    '🛡️ [WinnerAutoPay-Main] Ordem ${orderId.substring(0, 8)} já paga e taxa confirmada — concluindo');
-                return true;
-              }
+            // v971: reconciliar ANTES do "ja pago -> pula".
+            final recWin = await ProviderPaymentGuard.reconciliar(
+                orderId, breezProvider.consultaDeEnvios());
+            if (recWin == Reconciliacao.jaPago) {
+              broLog('[WinnerAutoPay-Main] provedor ja liquidado ? nao paga');
+              return true;
             }
+            if (recWin == Reconciliacao.esperar) {
+              broLog('[WinnerAutoPay-Main] pagamento EM TRANSITO ou '
+                  'inconclusivo ? nao paga outra invoice');
+              return false;
+            }
+
             // Se o admin já reembolsou o provedor, o caminho do dinheiro é o
             // reembolso (onAutoPayDisputeReimbursement) — não pagar 2x.
             String? adminInvoice;
@@ -1506,275 +1423,182 @@ class BroApp extends StatelessWidget {
               return false;
             }
 
-            for (int attempt = 1; attempt <= 3; attempt++) {
-              try {
-                Map<String, dynamic>? payResult;
-                if (breezProvider.isInitialized) {
-                  payResult = await breezProvider.payInvoice(providerInvoice!);
-                } else {
-                  broLog(
-                      '⚠️ [WinnerAutoPay-Main] Nenhuma carteira inicializada');
-                  return false;
-                }
-                if (payResult != null && payResult['success'] == true) {
-                  broLog(
-                      '✅ [WinnerAutoPay-Main] Provedor pago na tentativa $attempt');
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  // Taxa da plataforma (2% da base, padrão v621)
-                  final amountSats = (order.btcAmount * 100000000).round();
-                  if (AppConfig.isPlatformLightningAddressValid &&
-                      amountSats > 0) {
-                    await PlatformFeeService.sendPlatformFee(
-                      orderId: orderId,
-                      totalSats: amountSats,
-                      knownFeeHash:
-                          order.metadata?['feePaymentHash'] as String?,
-                    );
-                  }
-                  // v823a: atestar a entrega no relay (preimage = prova
-                  // verificável por qualquer um: sha256 == payment_hash)
-                  final pre = payResult['payment']?['preimage'] as String?;
-                  if (pre != null && pre.isNotEmpty) {
-                    orderProvider.updateOrderMetadataLocal(
-                        orderId, {'paymentPreimage': pre});
-                    unawaited(orderProvider
-                        .updateOrderStatus(
-                          orderId: orderId,
-                          status: 'completed',
-                          providerId: order.providerId,
-                          paymentProof: pre,
-                        )
-                        .catchError((_) => false));
-                  }
-                  return true;
-                }
-                final payError =
-                    payResult?['error']?.toString().toLowerCase() ?? '';
-                if (payError.contains('alreadyexists') ||
-                    payError.contains('already paid') ||
-                    payError.contains('already settled') ||
-                    payError.contains('preimage request already exists')) {
-                  // v820e: string 'already paid' só vale com hash LIQUIDADO.
-                  final ev2 = await verifySettledProviderPayment(orderId);
-                  if (ev2 == true) {
-                    broLog(
-                        '✅ [WinnerAutoPay-Main] Invoice já pago E liquidado (verificado) — sucesso');
-                    await ProviderPaymentGuard.markPaid(orderId);
-                    // v820f: a taxa também sai NESTE ramo — antes retornava
-                    // sucesso SEM enviar a taxa da plataforma.
-                    final amountSats = (order.btcAmount * 100000000).round();
-                    if (AppConfig.isPlatformLightningAddressValid &&
-                        amountSats > 0) {
-                      await PlatformFeeService.sendPlatformFee(
-                        orderId: orderId,
-                        totalSats: amountSats,
-                        knownFeeHash:
-                            order.metadata?['feePaymentHash'] as String?,
-                      );
-                    }
-                    return true;
-                  }
-                  broLog(
-                      '⚠️ [WinnerAutoPay-Main] "já pago" sem evidência liquidada — próximo sync re-verifica');
-                  return false;
-                }
-                broLog(
-                    '⚠️ [WinnerAutoPay-Main] Tentativa $attempt falhou: ${payResult?['error']}');
-              } catch (e) {
-                final errStr = e.toString().toLowerCase();
-                if (errStr.contains('alreadyexists') ||
-                    errStr.contains('already paid') ||
-                    errStr.contains('preimage request already exists')) {
-                  // v820e: idem — só com hash LIQUIDADO, e com a taxa (v820f).
-                  final ev2 = await verifySettledProviderPayment(orderId);
-                  if (ev2 == true) {
-                    broLog(
-                        '✅ [WinnerAutoPay-Main] Invoice já pago E liquidado (exception, verificado)');
-                    await ProviderPaymentGuard.markPaid(orderId);
-                    final amountSats = (order.btcAmount * 100000000).round();
-                    if (AppConfig.isPlatformLightningAddressValid &&
-                        amountSats > 0) {
-                      await PlatformFeeService.sendPlatformFee(
-                        orderId: orderId,
-                        totalSats: amountSats,
-                        knownFeeHash:
-                            order.metadata?['feePaymentHash'] as String?,
-                      );
-                    }
-                    return true;
-                  }
-                  broLog(
-                      '⚠️ [WinnerAutoPay-Main] "já pago" (exception) sem evidência liquidada — próximo sync re-verifica');
-                  return false;
-                }
-                broLog('⚠️ [WinnerAutoPay-Main] Tentativa $attempt erro: $e');
-              }
-              if (attempt < 3) {
-                await Future.delayed(const Duration(seconds: 2));
-              }
+            final payResult = await breezProvider.enviarInvoiceDaOrdem(orderId, providerInvoice,
+                falhaConfirmada: recWin == Reconciliacao.pagarDeNovo);
+            if (payResult == null || payResult['success'] != true) return false;
+            await ProviderPaymentGuard.markPaid(orderId);
+            // Taxa da plataforma (2% da base, padrão v621)
+            final amountSats = (order.btcAmount * 100000000).round();
+            if (AppConfig.isPlatformLightningAddressValid &&
+                amountSats > 0) {
+              await PlatformFeeService.sendPlatformFee(
+                orderId: orderId,
+                feeOrder: order,
+                totalSats: amountSats,
+                knownFeeHash:
+                    order.metadata?['feePaymentHash'] as String?,
+              );
             }
-            broLog(
-                '❌ [WinnerAutoPay-Main] 3 tentativas falharam para ${orderId.substring(0, 8)}');
-            return false;
-          };
+            // v823a: atestar a entrega no relay (preimage = prova
+            // verificável por qualquer um: sha256 == payment_hash)
+            final pre = payResult['payment']?['preimage'] as String?;
+            if (pre != null && pre.isNotEmpty) {
+              orderProvider.updateOrderMetadataLocal(
+                  orderId, {'paymentPreimage': pre});
+              unawaited(orderProvider
+                  .updateOrderStatus(
+                    orderId: orderId,
+                    status: 'completed',
+                    providerId: order.providerId,
+                    paymentProof: pre,
+                  )
+                  .catchError((_) => false));
+            }
+            return true;
+          });
 
           // v820f: reconciliação de ordens 'completed' SEM evidência de
           // pagamento liquidado ao provedor. A regra: completou sem o
           // provedor receber → paga aqui, sozinho, com todas as travas
           // (invoice de quem PROVOU — v723; teto de valor; anti double-pay
           // com evidência — v820e). Caso-âncora: 98bc3e84 (17/11).
+
+
           orderProvider.onReconcileProviderPayment =
               (String orderId, order) async {
-            broLog(
-                '🔎 [ReconcilePay-Main] Verificando pagamento da ordem completed ${orderId.substring(0, 8)}');
-            // 0) Já pago de verdade? Evidência settled encerra sem pagar.
-            final ev = await verifySettledProviderPayment(orderId);
-            if (ev == true) {
-              await ProviderPaymentGuard.markPaid(orderId);
-              final amountSats = (order.btcAmount * 100000000).round();
-              if (AppConfig.isPlatformLightningAddressValid && amountSats > 0) {
-                await PlatformFeeService.sendPlatformFee(
+            broLog('[ReconcilePay-Main] Verificando pagamento da ordem '
+                'completed ${orderId.substring(0, 8)}');
+
+            // v980: decisao + acao na CLASSE de producao.
+            //
+            // Antes a decisao ficava aqui e a acao num bloco `if (ev == true)`
+            // que marcava pago SEM PAGAR. Agora a classe
+            // `ReconciliacaoPagamentoProvedor` faz as duas coisas, e o teste
+            // chama ELA (nao uma copia).
+            final rec = ReconciliacaoPagamentoProvedor(
+              orderId: orderId,
+              // v981: listagem COMPLETA (sem limite) + sync. Devolve `null`
+              // quando o historico nao e confiavel ? a classe trata como
+              // `esperar`. O corte `>= 1000` saiu: ler tudo resolve.
+              listarHistorico: () => breezProvider.listarHistoricoCompleto(),
+              preimageNoRelay: () async {
+                final pre = (order.metadata?['paymentPreimage'] ??
+                        order.metadata?['paymentProof']) as String?;
+                if (pre == null || pre.isEmpty) return false;
+                var hash =
+                    order.metadata?['providerInvoicePaymentHash'] as String?;
+                if (hash == null || hash.isEmpty) {
+                  final inv = order.metadata?['providerInvoice'] as String?;
+                  if (inv != null && inv.isNotEmpty) {
+                    try {
+                      final dec = await breezProvider.decodeInvoice(inv);
+                      hash = dec?['invoice']?['paymentHash'] as String?;
+                    } catch (_) {}
+                  }
+                }
+                if (hash == null || hash.isEmpty) return false;
+                return PaymentProof.verifyPreimage(
+                    preimageHex: pre, paymentHashHex: hash);
+              },
+              // v981: pagamento com as travas na CLASSE (invoice de quem
+              // provou, validade, teto, registro da tentativa antes de pagar).
+              pagar: () async {
+                final pag = PagamentoProvedorDaOrdem(
                   orderId: orderId,
-                  totalSats: amountSats,
-                  knownFeeHash: order.metadata?['feePaymentHash'] as String?,
+                  baseSats: (order.btcAmount * 100000000).round(),
+                  providerFeePercent: AppConfig.providerFeePercent,
+                  buscarInvoice: () async {
+                    try {
+                      final proof = await NostrOrderService()
+                          .fetchProofWithInvoice(orderId)
+                          .timeout(const Duration(seconds: 12),
+                              onTimeout: () => null);
+                      final inv = proof?['providerInvoice'] as String?;
+                      if (inv != null && inv.isNotEmpty) return inv;
+                    } catch (_) {}
+                    return order.metadata?['providerInvoice'] as String?;
+                  },
+                  decodificar: (inv) async {
+                    final d = await breezProvider.decodeInvoice(inv);
+                    if (d == null || d['success'] != true) return null;
+                    return InvoiceParaPagar(
+                      paymentHash: d['invoice']?['paymentHash'] as String?,
+                      amountSats: int.tryParse(
+                              d['invoice']?['amountSats']?.toString() ?? '0') ??
+                          0,
+                      timestampSecs: int.tryParse(
+                              d['invoice']?['timestamp']?.toString() ?? '0') ??
+                          0,
+                      expirySecs: int.tryParse(
+                              d['invoice']?['expiry']?.toString() ?? '0') ??
+                          0,
+                    );
+                  },
+                  // Só chamado no ramo `pagarDeNovo` validado pela classe real.
+                  registrarTentativa: (hash) => ProviderPaymentGuard
+                      .registerBeforeSend(orderId, hash, falhaConfirmada: true),
+                  pagar: (inv) async {
+                    final r = await breezProvider.payInvoice(inv);
+                    if (r != null && r['success'] == true) {
+                      final pre = r['payment']?['preimage'] as String?;
+                      return (preimage: pre, emTransito: false);
+                    }
+                    final transito = r?['mayStillSucceed'] == true ||
+                        r?['pending'] == true;
+                    return (preimage: null, emTransito: transito);
+                  },
+                  agora: DateTime.now,
                 );
-              }
-              broLog(
-                  '✅ [ReconcilePay-Main] ${orderId.substring(0, 8)} já paga (evidência) — taxa reconciliada');
-              return true;
-            }
-            if (ev == null) {
-              broLog(
-                  '⏳ [ReconcilePay-Main] ${orderId.substring(0, 8)}: evidência não verificável agora — próximo sync');
-              return false;
-            }
-            if (ProviderPaymentGuard.isPaid(orderId)) {
-              // flag sem evidência (verificado) → limpar antes de pagar (v820e)
-              await ProviderPaymentGuard.clearPaid(orderId);
-            }
-            // 1) Invoice de QUEM PROVOU (v723) — nunca de refresh de terceiro
-            String? providerInvoice;
-            try {
-              final proof = await NostrOrderService()
-                  .fetchProofWithInvoice(orderId)
-                  .timeout(const Duration(seconds: 12), onTimeout: () => null);
-              providerInvoice = proof?['providerInvoice'];
-            } catch (_) {}
-            if (providerInvoice == null || providerInvoice.isEmpty) {
-              providerInvoice = order.metadata?['providerInvoice'] as String?;
-            }
-            if (providerInvoice == null || providerInvoice.isEmpty) {
-              broLog(
-                  '❌ [ReconcilePay-Main] sem providerInvoice para ${orderId.substring(0, 8)}');
-              return false;
-            }
-            // 2) validação: decode + expiry + teto (mesma classe do WinnerAutoPay)
-            try {
-              if (!breezProvider.isInitialized) return false;
-              final decoded =
-                  await breezProvider.decodeInvoice(providerInvoice);
-              if (decoded == null || decoded['success'] != true) {
-                broLog('🚨 [ReconcilePay-Main] falha ao decodificar invoice');
-                return false;
-              }
-              final tsSecs = int.tryParse(
-                      decoded['invoice']?['timestamp']?.toString() ?? '0') ??
-                  0;
-              final expSecs = int.tryParse(
-                      decoded['invoice']?['expiry']?.toString() ?? '0') ??
-                  0;
-              if (tsSecs > 0 &&
-                  expSecs > 0 &&
-                  DateTime.now().isAfter(DateTime.fromMillisecondsSinceEpoch(
-                      (tsSecs + expSecs) * 1000))) {
-                broLog(
-                    '⏳ [ReconcilePay-Main] invoice EXPIRADO — o provedor renova');
-                return false;
-              }
-              final invoiceSats = int.tryParse(
-                      decoded['invoice']?['amountSats']?.toString() ?? '0') ??
-                  0;
-              final baseSats = (order.btcAmount * 100000000).round();
-              final sanityCap = ((baseSats +
-                          (baseSats * AppConfig.providerFeePercent).round()) *
-                      2)
-                  .ceil();
-              if (invoiceSats <= 0 ||
-                  (sanityCap > 0 && invoiceSats > sanityCap)) {
-                broLog(
-                    '🚨 [ReconcilePay-Main] invoice fora do teto: $invoiceSats (cap $sanityCap)');
-                return false;
-              }
-              await ProviderPaymentGuard.recordAttempt(
-                orderId,
-                decoded['invoice']?['paymentHash']?.toString(),
-              );
-            } catch (e) {
-              broLog('🚨 [ReconcilePay-Main] erro ao validar invoice: $e');
-              return false;
-            }
-            // 3) pagar (1 tentativa por passe — o cooldown de 10min governa)
-            try {
-              final payResult = await breezProvider.payInvoice(providerInvoice);
-              if (payResult != null && payResult['success'] == true) {
-                await ProviderPaymentGuard.markPaid(orderId);
+                final res = await pag.executar();
+                if (!res.pagou) {
+                  broLog('[ReconcilePay-Main] nao pagou: ${res.motivo}');
+                }
+                return res.preimage;
+              },
+              marcarPago: () => ProviderPaymentGuard.markPaid(orderId),
+              gravarVerified: () async =>
+                  orderProvider.updateOrderMetadataLocal(orderId, {
+                'providerPaidVerifiedAt': DateTime.now().toIso8601String()
+              }),
+              registrarProva: (preimage) async {
+                // v981: regressao do v823a ? gravar a preimage e publicar a
+                // prova de entrega no relay. Sem isso a ordem fica sem
+                // evidencia numa disputa.
+                orderProvider.updateOrderMetadataLocal(
+                    orderId, {'paymentPreimage': preimage});
+                unawaited(orderProvider
+                    .updateOrderStatus(
+                      orderId: orderId,
+                      status: 'completed',
+                      providerId: order.providerId,
+                      paymentProof: preimage,
+                    )
+                    .catchError((_) => false));
+              },
+              cobrarTaxa: () async {
                 final amountSats = (order.btcAmount * 100000000).round();
                 if (AppConfig.isPlatformLightningAddressValid &&
                     amountSats > 0) {
                   await PlatformFeeService.sendPlatformFee(
                     orderId: orderId,
+                    feeOrder: order,
                     totalSats: amountSats,
                     knownFeeHash: order.metadata?['feePaymentHash'] as String?,
                   );
                 }
-                broLog(
-                    '✅ [ReconcilePay-Main] ${orderId.substring(0, 8)} PAGA na reconciliação');
-                // v823a: atestar a entrega no relay (preimage = prova verificável)
-                final pre = payResult['payment']?['preimage'] as String?;
-                if (pre != null && pre.isNotEmpty) {
-                  orderProvider.updateOrderMetadataLocal(
-                      orderId, {'paymentPreimage': pre});
-                  unawaited(orderProvider
-                      .updateOrderStatus(
-                        orderId: orderId,
-                        status: 'completed',
-                        providerId: order.providerId,
-                        paymentProof: pre,
-                      )
-                      .catchError((_) => false));
-                }
-                return true;
-              }
-              final err = payResult?['error']?.toString().toLowerCase() ?? '';
-              if (err.contains('alreadyexists') ||
-                  err.contains('already paid') ||
-                  err.contains('already settled') ||
-                  err.contains('preimage request already exists')) {
-                // v820e: só vale com evidência liquidada
-                final ev2 = await verifySettledProviderPayment(orderId);
-                if (ev2 == true) {
-                  await ProviderPaymentGuard.markPaid(orderId);
-                  final amountSats = (order.btcAmount * 100000000).round();
-                  if (AppConfig.isPlatformLightningAddressValid &&
-                      amountSats > 0) {
-                    await PlatformFeeService.sendPlatformFee(
-                      orderId: orderId,
-                      totalSats: amountSats,
-                      knownFeeHash:
-                          order.metadata?['feePaymentHash'] as String?,
-                    );
-                  }
-                  return true;
-                }
-                return false; // pendente em voo — o próximo sync re-verifica
-              }
-              broLog(
-                  '⚠️ [ReconcilePay-Main] pagamento falhou: ${payResult?['error']}');
-              return false;
-            } catch (e) {
-              broLog('⚠️ [ReconcilePay-Main] exceção ao pagar: $e');
+              },
+            );
+
+            final resultado = await rec.executar(
+              tentativaLocalHash: ProviderPaymentGuard.attemptHashFor(orderId),
+            );
+            if (resultado.decisao == DecisaoPagamentoProvedor.esperar) {
               return false;
             }
+            if (resultado.decisao == DecisaoPagamentoProvedor.jaPago) {
+              return true;
+            }
+            return resultado.pagou && resultado.marcouPago;
           };
 
           // v133: Callback para gerar invoice Lightning (provider side)

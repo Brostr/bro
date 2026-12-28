@@ -1,0 +1,20 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SOMENTE BUILD DE TESTE (BRO_TEST_ENV=true).
+
+  Libera cleartext (ws:// e http://) para o ambiente de teste local, que roda
+  no PC (relay Docker na 7999 + backend Node na 3999). O IP do PC muda com
+  DHCP, e o Android nao aceita faixa de IP em <domain-config> — por isso o
+  base-config libera cleartext.
+
+  Este arquivo NAO e usado em producao: o manifest aponta para
+  @xml/network_security_config quando BRO_TEST_ENV nao esta definido, e la
+  cleartextTrafficPermitted continua false.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

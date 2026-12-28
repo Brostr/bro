@@ -1,22 +1,23 @@
 ﻿import 'dart:async';
 import 'dart:convert';
-import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show Color;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:nostr/nostr.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'package:bro_app/services/nip98_signer.dart';
 import 'package:bro_app/services/order_reminder_service.dart';
+import 'package:bro_app/services/secure_storage_factory.dart';
 import 'package:bro_app/services/orders_storage.dart';
 import 'package:bro_app/models/notification_item.dart';
 import 'package:workmanager/workmanager.dart';
+import '../config.dart';
 
 /// v262: Servico de notificacoes em background
 /// Roda em isolate separado via workmanager — NAO toca no fluxo principal do app.
@@ -35,16 +36,18 @@ const int _kindBroPaymentProof = 30080;
 const int _kindBroComplete = 30081;
 
 // Relays para consulta (somente leitura)
-const List<String> _relays = [
-  'wss://relay.damus.io',
-  'wss://nos.lol',
-  'wss://relay.primal.net',
-  'wss://relay.nostr.band', // fallback
-];
+// v1000: mesma lista do NostrOrderService. A antiga (damus, nos.lol, primal,
+// nostr.band) tinha 3 relays fora do ar em 09/12 e nao tinha os relays do
+// Bro: em segundo plano so o primal respondia.
+final List<String> _relays = AppConfig.orderRelays;
 
 /// Callback top-level que o workmanager chama em background isolate
 @pragma('vm:entry-point')
 void broBackgroundCallbackDispatcher() {
+  // Isolate separado: o setPrefix do main() não vale aqui.
+  if (AppConfig.testEnv) {
+    SharedPreferences.setPrefix('flutter.test_');
+  }
   Workmanager().executeTask((taskName, inputData) async {
     try {
       broLog('[BRO-BG] Task iniciada: $taskName');
@@ -111,10 +114,7 @@ Future<void> cancelBackgroundNotifications() async {
 /// Verifica relays Nostr por novos eventos e dispara notificacoes
 Future<void> _checkNostrForNewEvents() async {
   // 1. Recuperar pubkey do storage seguro
-  const secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-  );
+  final secureStorage = SecureStorageFactory.create();
   
   final userPubkey = await secureStorage.read(key: 'nostr_public_key');
   if (userPubkey == null || userPubkey.isEmpty) {
@@ -400,10 +400,20 @@ Future<void> _showNotificationForEvent(Map<String, dynamic> event, String userPu
       }
       break;
       
-    case _kindBroComplete: // 30081 - Ordem completada
-      title = 'Troca Concluida!';
-      body = 'Sua ordem $shortOrderId foi concluida com sucesso.';
-      payload = 'order_completed:$orderId';
+    case _kindBroComplete: // 30081 - comprovante do provedor / invoice nova
+      final statusLocal = content['type'] == 'bro_invoice_refresh'
+          ? null
+          : await _statusLocalDaOrdem(orderId, userPubkey);
+      final aviso = avisoDoKind30081Bg(content, orderId, statusLocal: statusLocal);
+      if (aviso == null) {
+        broLog('[BRO-BG] kind 30081 ${content['type'] ?? '?'} de $shortOrderId '
+            '(local=${statusLocal ?? '?'}) — sem notificacao local');
+        return;
+      }
+      title = aviso.title;
+      body = aviso.body;
+      payload = aviso.payload;
+      importance = Importance.max;
       break;
       
     case _kindBroOrder: // 30078 - Nova ordem disponivel
@@ -505,6 +515,58 @@ Future<bool> _orderBelongsToUser(String orderId, String userPubkey) async {
   }
 }
 
+/// v1005: status da ordem neste aparelho, ou null (não achou ou erro).
+Future<String?> _statusLocalDaOrdem(String orderId, String userPubkey) async {
+  if (orderId.isEmpty || userPubkey.isEmpty) return null;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = await OrdersStorage.read(prefs, userPubkey);
+    if (raw == null || raw.isEmpty) return null;
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return null;
+    for (final item in decoded) {
+      if (item is! Map) continue;
+      final id = (item['id'] ?? item['orderId'] ?? '').toString();
+      if (id == orderId) return item['status']?.toString();
+    }
+  } catch (e) {
+    broLog('[BRO-BG] _statusLocalDaOrdem erro: $e');
+  }
+  return null;
+}
+
+const _statusForaDaConferencia = {'completed', 'liquidated', 'cancelled', 'disputed'};
+
+/// v1005: aviso local de um kind 30081, ou null quando não há o que avisar.
+///
+/// O 30081 nunca é a troca concluída. O `bro_complete` é o COMPROVANTE do
+/// provedor (leva status `awaiting_confirmation` desde o v875): o comprador
+/// ainda precisa conferir e liberar. O `bro_invoice_refresh` é só a invoice
+/// nova do provedor, que o v622 manda em silêncio. Desde o v262 os dois viravam
+/// "Troca Concluida!" com a chave `order_completed`, que ainda engolia o aviso
+
+
+///
+/// A chave `payment_received` é a mesma do push `awaiting_confirmation` (v553)
+/// e do aviso do app aberto, então quem já foi avisado não recebe de novo.
+/// Comprovante de ordem que neste aparelho já saiu da conferência
+/// ([statusLocal]) não avisa: o bg lê até 2h para trás.
+@visibleForTesting
+({String title, String body, String payload})? avisoDoKind30081Bg(
+  Map<String, dynamic> content,
+  String orderId, {
+  String? statusLocal,
+}) {
+  if (content['type'] == 'bro_invoice_refresh') return null;
+  if (_statusForaDaConferencia.contains(statusLocal)) return null;
+  final shortOrderId = orderId.length > 8 ? orderId.substring(0, 8) : orderId;
+  return (
+    title: 'Comprovante Recebido!',
+    body: 'Comprovante recebido para ordem $shortOrderId. Verifique e confirme.',
+    payload: 'payment_received:$orderId',
+  );
+}
+
 // ============================================================
 // FCM TOKEN REFRESH EM BACKGROUND
 // v396: Renova token FCM e re-registra no BRIX a cada 15min
@@ -536,10 +598,7 @@ Future<void> refreshFcmTokenFromPush() => _refreshFcmToken();
 Future<void> _refreshFcmToken() async {
   try {
     // 1. Recuperar pubkey e private key do storage seguro
-    const secureStorage = FlutterSecureStorage(
-      aOptions: AndroidOptions(encryptedSharedPreferences: true),
-      iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-    );
+    final secureStorage = SecureStorageFactory.create();
 
     final userPubkey = await secureStorage.read(key: 'nostr_public_key');
     if (userPubkey == null || userPubkey.isEmpty) {
@@ -581,34 +640,21 @@ Future<void> _refreshFcmToken() async {
       'fcm_token': fcmToken,
       if (appBuild != null) 'app_build': appBuild,
     });
-    final brixPayloadHash = crypto.sha256.convert(utf8.encode(brixBody)).toString();
-    final nip98Event = Event.from(
-      kind: 27235,
-      tags: [
-        ['u', url],
-        ['method', 'POST'],
-        ['payload', brixPayloadHash],
-      ],
-      content: '',
-      privkey: privateKey,
-    );
-    final eventMap = {
-      'id': nip98Event.id,
-      'pubkey': nip98Event.pubkey,
-      'created_at': nip98Event.createdAt,
-      'kind': nip98Event.kind,
-      'tags': nip98Event.tags,
-      'content': nip98Event.content,
-      'sig': nip98Event.sig,
-    };
-    final authHeader = 'Nostr ${base64Encode(utf8.encode(jsonEncode(eventMap)))}';
+    // v1002: um evento NIP-98 novo por tentativa. A repetição reaproveitava
+    // o mesmo header, que o servidor recusa como replay (401).
+    String brixAuth() => autorizacaoNip98(
+          url: url,
+          method: 'POST',
+          privateKey: privateKey,
+          corpoJson: brixBody,
+        );
 
     // 4. Registrar token no BRIX server com NIP-98 auth
     final response = await http.post(
       Uri.parse(url),
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': authHeader,
+        'Authorization': brixAuth(),
       },
       body: brixBody,
     ).timeout(const Duration(seconds: 10));
@@ -629,7 +675,7 @@ Future<void> _refreshFcmToken() async {
           Uri.parse(url),
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': authHeader,
+            'Authorization': brixAuth(),
           },
           body: brixBody,
         ).timeout(const Duration(seconds: 10));
@@ -647,33 +693,19 @@ Future<void> _refreshFcmToken() async {
         return;
       }
       final backendBody = jsonEncode({'fcm_token': fcmToken});
-      final backendPayloadHash = crypto.sha256.convert(utf8.encode(backendBody)).toString();
-      final backendNip98 = Event.from(
-        kind: 27235,
-        tags: [
-          ['u', backendUrl],
-          ['method', 'POST'],
-          ['payload', backendPayloadHash],
-        ],
-        content: '',
-        privkey: privateKey,
-      );
-      final backendEventMap = {
-        'id': backendNip98.id,
-        'pubkey': backendNip98.pubkey,
-        'created_at': backendNip98.createdAt,
-        'kind': backendNip98.kind,
-        'tags': backendNip98.tags,
-        'content': backendNip98.content,
-        'sig': backendNip98.sig,
-      };
-      final backendAuth = 'Nostr ${base64Encode(utf8.encode(jsonEncode(backendEventMap)))}';
+      // v1002: um evento NIP-98 novo por tentativa (repetir o header = 401).
+      String backendAuth() => autorizacaoNip98(
+            url: backendUrl,
+            method: 'POST',
+            privateKey: privateKey,
+            corpoJson: backendBody,
+          );
 
       final backendResp = await http.post(
         Uri.parse(backendUrl),
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': backendAuth,
+          'Authorization': backendAuth(),
         },
         body: backendBody,
       ).timeout(const Duration(seconds: 10));
@@ -689,9 +721,9 @@ Future<void> _refreshFcmToken() async {
             Uri.parse(backendUrl),
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': backendAuth,
+              'Authorization': backendAuth(),
             },
-            body: jsonEncode({'fcm_token': fcmToken}),
+            body: backendBody,
           ).timeout(const Duration(seconds: 10));
           broLog('[BRO-BG-FCM] Backend retry: ${retryResp.statusCode == 200 ? "OK" : "FAIL ${retryResp.statusCode}"}');
         } catch (e2) {
@@ -731,10 +763,7 @@ Future<void> _checkAutoLiquidationBackground() async {
     await lockPrefs.setInt(_bgAutoLiqLockKey, nowMs);
     
     // 1. Recuperar chaves do storage seguro
-    const secureStorage = FlutterSecureStorage(
-      aOptions: AndroidOptions(encryptedSharedPreferences: true),
-      iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-    );
+    final secureStorage = SecureStorageFactory.create();
     
     final userPubkey = await secureStorage.read(key: 'nostr_public_key');
     final privateKey = await secureStorage.read(key: 'nostr_private_key');
@@ -896,7 +925,8 @@ Future<void> _checkAutoLiquidationBackground() async {
       await _bgNotifications?.show(
         'auto_liq'.hashCode % 2147483647,
         '⚡ Auto-liquidação concluída',
-        '$successCount ordem(ns) liquidada(s) automaticamente. Seus ganhos foram liberados.',        const NotificationDetails(
+        '$successCount ordem(ns) encerrada(s) por prazo. Confira o recebimento na carteira.',
+        const NotificationDetails(
           android: AndroidNotificationDetails(
             'bro_app_channel',
             'Bro App',
@@ -914,7 +944,7 @@ Future<void> _checkAutoLiquidationBackground() async {
       );
       await NotificationInbox.addRaw(
         title: '⚡ Auto-liquidação concluída',
-        body: '$successCount ordem(ns) liquidada(s) automaticamente. Seus ganhos foram liberados.',
+        body: '$successCount ordem(ns) encerrada(s) por prazo. Confira o recebimento na carteira.',
         payload: 'liquidated:auto_liq_${DateTime.now().millisecondsSinceEpoch}',
       );
       
@@ -936,10 +966,7 @@ Future<void> _checkAutoLiquidationBackground() async {
 /// (status=accepted) e usuario pendente de confirmacao (status=awaiting_confirmation).
 Future<void> _checkOrderRemindersBackground() async {
   try {
-    const secureStorage = FlutterSecureStorage(
-      aOptions: AndroidOptions(encryptedSharedPreferences: true),
-      iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-    );
+    final secureStorage = SecureStorageFactory.create();
     final userPubkey = await secureStorage.read(key: 'nostr_public_key');
     if (userPubkey == null || userPubkey.isEmpty) return;
 
@@ -964,6 +991,28 @@ Future<void> _checkOrderRemindersBackground() async {
   }
 }
 
+/// v1000: status terminal DESTA ordem carregado num evento, ou null.
+///
+/// O relay pode devolver eventos de outras ordens (apexcord e bro-relay2
+/// ignoram filtro desconhecido): só vale o `orderId` do conteúdo.
+@visibleForTesting
+String? statusTerminalDaOrdemBg(Object? eventData, String orderId) {
+  const terminalStatuses = {'liquidated', 'completed', 'cancelled', 'disputed'};
+  if (eventData is! Map) return null;
+  final contentRaw = eventData['content'];
+  if (contentRaw is! String) return null;
+  try {
+    final content = jsonDecode(contentRaw);
+    if (content is! Map || content['orderId'] != orderId) return null;
+    final status = content['status'];
+    return status is String && terminalStatuses.contains(status)
+        ? status
+        : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// v569b: Verifica no Nostr se uma ordem já está em estado terminal
 /// (liquidated, completed, cancelled, disputed). Retorna o status terminal
 /// encontrado, ou null se nenhum evento terminal foi encontrado.
@@ -972,7 +1021,6 @@ Future<void> _checkOrderRemindersBackground() async {
 /// re-publicar quando a ordem já foi disputada/concluída por outro caminho.
 /// Cache local pode estar stale se o app não foi aberto desde então.
 Future<String?> _fetchTerminalStatusFromNostr(String orderId) async {
-  const terminalStatuses = {'liquidated', 'completed', 'cancelled', 'disputed'};
   for (final relay in _relays.take(3)) {
     try {
       final channel = WebSocketChannel.connect(Uri.parse(relay));
@@ -984,10 +1032,12 @@ Future<String?> _fetchTerminalStatusFromNostr(String orderId) async {
       }
 
       final subId = 'bg-tstatus-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
-      // Query para eventos kind 30080/30081 desta orderId.
+      // v1000: `#r` (indexado; todo update 30080 leva ['r', orderId]).
+      // O filtro antigo `#orderId` não é indexado: o primal recusa e o
+      // apexcord/bro-relay2 o ignoram e devolvem eventos de outras ordens.
       final filter = {
-        'kinds': [_kindBroPaymentProof, _kindBroComplete],
-        '#orderId': [orderId],
+        'kinds': [_kindBroPaymentProof],
+        '#r': [orderId],
         'limit': 30,
       };
       channel.sink.add(jsonEncode(['REQ', subId, filter]));
@@ -1001,21 +1051,13 @@ Future<String?> _fetchTerminalStatusFromNostr(String orderId) async {
           try {
             final response = jsonDecode(msg.toString());
             if (response is! List || response.isEmpty) continue;
-            if (response[0] == 'EOSE') break;
+            if (response[0] == 'EOSE' || response[0] == 'CLOSED') break;
             if (response[0] != 'EVENT' || response.length < 3) continue;
-            final eventData = response[2];
-            if (eventData is! Map) continue;
-            final contentRaw = eventData['content'];
-            if (contentRaw is! String) continue;
-            try {
-              final content = jsonDecode(contentRaw);
-              if (content is! Map) continue;
-              final status = content['status'] as String?;
-              if (status != null && terminalStatuses.contains(status)) {
-                foundStatus = status;
-                break;
-              }
-            } catch (_) {}
+            final status = statusTerminalDaOrdemBg(response[2], orderId);
+            if (status != null) {
+              foundStatus = status;
+              break;
+            }
           } catch (_) {}
         }
       } catch (_) {}

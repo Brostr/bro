@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:nostr/nostr.dart';
+import '../config.dart';
 import 'storage_service.dart';
 
 /// Modelo de perfil Nostr
@@ -66,16 +67,8 @@ class NostrProfileService {
   final Map<String, NostrProfile> _profileCache = {};
 
   // Lista de relays (o do Bro primeiro — é onde publicamos)
-  static const List<String> defaultRelays = [
-    'wss://apexcord.duckdns.org',
-    'wss://bro-relay2.fly.dev', // v732: relay próprio na Fly
-    'wss://relay.primal.net',
-    'wss://relay.damus.io',
-    'wss://relay.nostr.band',
-    'wss://nos.lol',
-    'wss://relay.snort.social',
-    'wss://nostr.wine',
-  ];
+  // Fonte única: AppConfig.profileRelays (em TEST_ENV vira só o relay local).
+  static List<String> get defaultRelays => AppConfig.profileRelays;
 
   /// v694: publica o perfil como kind 0 ASSINADO pela chave do usuário.
   /// É assim que o nome fica VINCULADO à npub de verdade: reimportou a chave,

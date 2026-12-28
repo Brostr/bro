@@ -270,6 +270,32 @@ class NotificationService {
     );
   }
 
+  /// v995: o tier efetivo caiu — a garantia é em reais, convertida pela cotação.
+  Future<void> notifyTierAjustado({
+    required String tierEscolhido,
+    required String tierAtual,
+    required bool peloPreco,
+  }) async {
+    await _showNotification(
+      id: 'tier_ajuste'.hashCode,
+      title: '📉 Tier ajustado',
+      body: peloPreco
+          ? 'O preço do bitcoin caiu. Sua garantia é em reais e, na cotação de hoje, seus sats cobrem o $tierAtual. Complete o saldo para voltar ao $tierEscolhido.'
+          : 'Seu saldo ficou abaixo da garantia do $tierEscolhido. Agora você opera no $tierAtual. Complete o saldo para voltar.',
+      payload: 'tier_lost',
+      importance: Importance.high,
+    );
+  }
+
+  Future<void> notifyTierRestabelecido({required String tierName}) async {
+    await _showNotification(
+      id: 'tier_ajuste'.hashCode,
+      title: '✅ Tier restabelecido',
+      body: 'Sua garantia voltou a cobrir o $tierName.',
+      payload: 'tier_upgrade',
+    );
+  }
+
   /// Notifica que o prazo de auto-liquidação está chegando (para o provedor)
   Future<void> notifyAutoLiquidationPending({
     required String orderId,
@@ -278,7 +304,7 @@ class NotificationService {
     await _showNotification(
       id: orderId.hashCode + 20,
       title: '⏰ Prazo de Liquidação Chegou!',
-      body: 'A ordem de R\$ ${amountBrl.toStringAsFixed(2)} está pronta para auto-liquidação. Abra o app para receber seus ganhos.',
+      body: 'A ordem de R\$ ${amountBrl.toStringAsFixed(2)} está pronta para auto-liquidação. Abra o app para acompanhar o encerramento.',
       payload: 'auto_liquidation:$orderId',
       importance: Importance.max,
     );
@@ -291,8 +317,8 @@ class NotificationService {
   }) async {
     await _showNotification(
       id: orderId.hashCode + 21,
-      title: '⚡ Ordem Liquidada Automaticamente',
-      body: 'A ordem de R\$ ${amountBrl.toStringAsFixed(2)} foi liquidada. Você não confirmou em 36h, então os valores foram liberados para o Bro.',
+      title: 'Prazo da ordem encerrado',
+      body: 'A ordem de R\$ ${amountBrl.toStringAsFixed(2)} foi encerrada após 36h. Isso não confirma o pagamento.',
       payload: 'order_liquidated:$orderId',
       importance: Importance.high,
     );

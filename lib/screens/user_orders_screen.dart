@@ -9,6 +9,9 @@ import '../services/lnaddress_service.dart';
 import '../providers/order_provider.dart';
 import '../providers/breez_provider.dart';
 import '../config.dart';
+import '../utils/order_sort.dart';
+import '../l10n/app_localizations.dart';
+import '../widgets/divisoria_encerradas.dart';
 import '../services/nostr_order_service.dart';
 import 'user_order_detail_screen.dart';
 
@@ -486,6 +489,28 @@ class _UserOrdersScreenState extends State<UserOrdersScreen> {
   }
 
   List<Map<String, dynamic>> _getFilteredOrders() {
+    // v999: em aberto primeiro; concluídas/canceladas/resolvidas abaixo.
+    return ordenarAbertasPrimeiro<Map<String, dynamic>>(
+      _filtrarPorStatus(),
+      status: (o) => o['status'] as String?,
+      criadaEm: (o) =>
+          DateTime.tryParse((o['created_at'] ?? '').toString()) ?? DateTime.now(),
+      metadata: _metadataDe,
+    );
+  }
+
+  static Map<String, dynamic>? _metadataDe(Map<String, dynamic> o) =>
+      o['metadata'] is Map ? Map<String, dynamic>.from(o['metadata'] as Map) : null;
+
+  // v1002: mesmo critério da ordenação acima.
+  int _inicioDasEncerradas(List<Map<String, dynamic>> ordenadas) =>
+      inicioDasEncerradas<Map<String, dynamic>>(
+        ordenadas,
+        status: (o) => o['status'] as String?,
+        metadata: _metadataDe,
+      );
+
+  List<Map<String, dynamic>> _filtrarPorStatus() {
     if (_filterStatus == 'all') {
       return _orders;
     } else if (_filterStatus == 'active') {
@@ -1392,6 +1417,7 @@ class _UserOrdersScreenState extends State<UserOrdersScreen> {
   @override
   Widget build(BuildContext context) {
     final filteredOrders = _getFilteredOrders();
+    final encerradasDesde = _inicioDasEncerradas(filteredOrders);
     
     return Scaffold(
       appBar: AppBar(
@@ -1505,7 +1531,20 @@ class _UserOrdersScreenState extends State<UserOrdersScreen> {
                               padding: const EdgeInsets.all(16),
                               itemCount: filteredOrders.length,
                               itemBuilder: (context, index) {
-                                return _buildOrderCard(filteredOrders[index]);
+                                final card = _buildOrderCard(filteredOrders[index]);
+                                // v1002: linha entre as em aberto e as encerradas.
+                                if (index != encerradasDesde) {
+                                  return card;
+                                }
+                                return Column(
+                                  children: [
+                                    DivisoriaDeEncerradas(
+                                      texto: AppLocalizations.of(context)
+                                          .t('orders_closed_divider'),
+                                    ),
+                                    card,
+                                  ],
+                                );
                               },
                             ),
                           ),

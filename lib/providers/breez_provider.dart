@@ -7,7 +7,9 @@ import 'package:breez_sdk_spark_flutter/breez_sdk_spark.dart' as spark;
 import 'package:path_provider/path_provider.dart';
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:bro_app/services/log_utils.dart';
+import 'package:bro_app/services/provider_payment_guard.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config.dart';
 import '../config/breez_config.dart';
 import '../services/storage_service.dart';
 import '../services/brix_relay_service.dart';
@@ -249,7 +251,7 @@ class BreezProvider with ChangeNotifier {
       final appDir = await getApplicationDocumentsDirectory();
       final pubkey = await StorageService().getNostrPublicKey();
       final userDirSuffix = pubkey != null ? '_${pubkey.substring(0, 8)}' : '';
-      final storageDir = '${appDir.path}/breez_spark$userDirSuffix';
+      final storageDir = '${appDir.path}/${AppConfig.breezDirPrefix}$userDirSuffix';
 
       broLog('📁 Storage dir: $storageDir');
 
@@ -448,9 +450,15 @@ class BreezProvider with ChangeNotifier {
     } else if (event is spark.SdkEvent_PaymentFailed) {
       broLog('❌ PAGAMENTO FALHOU! Payment: ${event.payment.id}');
     } else if (event is spark.SdkEvent_Synced) {
+      // v983 [CPU]: `Synced` chega 1x por minuto e NAO muda nada visivel.
+      //
+      // Antes ele caia no `notifyListeners()` do fim do handler, que
+      // reconstruia a arvore de widgets inteira a cada minuto (medido: 25
+      // rebuilds em 10 min). O saldo ja e atualizado pelos eventos de
+      // pagamento e pelo `refresh()`.
       broLog('🔄 Wallet sincronizada');
-      // Verificar saldo após sincronização
       _checkBalanceAfterSync();
+      return;
     } else if (event is spark.SdkEvent_UnclaimedDeposits) {
       // CRÍTICO: Há depósitos on-chain não reivindicados!
       // Isso acontece quando alguém envia BTC on-chain para o endereço de swap
@@ -771,10 +779,110 @@ class BreezProvider with ChangeNotifier {
     return {'success': false, 'error': 'Erro desconhecido ao criar invoice'};
   }
 
-  /// Check payment status by payment hash
+  /// Ausência no snapshot é not_found, nunca uma falha terminal.
+  /// Para o mesmo hash, priorizar liquidado > pendente > falha.
+  static Map<String, dynamic> statusDaTentativa(
+    List<spark.Payment> pagamentos,
+    String paymentHash,
+  ) {
+    // v972 [CRITICO]: `List<dynamic>` fazia `p.status.name` virar chamada
+    // dinamica. `name` de enum e EXTENSAO, entao o acesso dinamico estoura
+    // `NoSuchMethodError: Class 'PaymentStatus' has no instance getter 'name'`
+    // para QUALQUER pagamento que casasse o hash. Resultado: o app passava a
+    // ver todo pagamento como "nao pago" (tela da ordem, deposito, status,
+    // monitor, BRIX e todas as reconciliacoes).
+    //
+    // Com `List<spark.Payment>` o acesso e estatico e o `name` resolve.
+    //
+    // v972: entre registros do MESMO hash, preferir o melhor desfecho:
+    // completed > pending > failed. Antes pegava o primeiro da lista, entao
+    // um registro antigo `failed` escondia o `completed` que veio depois.
+    spark.Payment? melhor;
+    var melhorRank = -1;
+    for (final p in pagamentos) {
+      final details = p.details;
+      if (details is! spark.PaymentDetails_Lightning) continue;
+      if (details.htlcDetails.paymentHash.toLowerCase() != paymentHash.toLowerCase()) continue;
+      final rank = switch (p.status) {
+        spark.PaymentStatus.completed => 2,
+        spark.PaymentStatus.pending => 1,
+        spark.PaymentStatus.failed => 0,
+      };
+      if (rank > melhorRank) {
+        melhorRank = rank;
+        melhor = p;
+      }
+    }
+
+    if (melhor == null) {
+      return {
+        'paid': false,
+        'status': 'not_found',
+        'paymentHash': paymentHash,
+      };
+    }
+
+    final details =
+        melhor.details as spark.PaymentDetails_Lightning;
+    return {
+      'paid': melhor.status == spark.PaymentStatus.completed,
+      'status': melhor.status.name,
+      'amountSats': melhor.amount.toString(),
+      'paymentHash': paymentHash,
+      'preimage': details.htlcDetails.preimage,
+      'direction': melhor.paymentType == spark.PaymentType.receive
+          ? 'receive'
+          : 'send',
+    };
+  }
+
+  /// Para os fluxos de ordem que já validaram o destino e o valor. Sem
+  /// registro durável, nem sequer chamar o SDK. Nunca repetir em timeout.
+  Future<Map<String, dynamic>?> enviarInvoiceDaOrdem(
+    String orderId,
+    String invoice, {
+    String? hashValidado,
+    bool falhaConfirmada = false,
+  }) async {
+    if (!isInitialized) return null;
+    try {
+      var hash = hashValidado;
+      if (hash == null) {
+        final decoded = await decodeInvoice(invoice);
+        if (decoded?['success'] != true) return null;
+        hash = decoded?['invoice']?['paymentHash'] as String?;
+      }
+      await ProviderPaymentGuard.registerBeforeSend(orderId, hash,
+          falhaConfirmada: falhaConfirmada);
+      return await payInvoice(invoice);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Um único snapshot fresco por reconciliação, inclusive após várias
+  /// renovações. Não incluir recebimentos nem reutilizar o snapshot no sync seguinte.
+  Future<Map<String, dynamic>> Function(String) consultaDeEnvios() {
+    Future<List<spark.Payment>>? snapshot;
+    Future<List<spark.Payment>> carregar() async {
+      final sdk = _sdk;
+      if (!_isInitialized || sdk == null) throw StateError('SDK indisponível');
+      await sdk.syncWallet(request: spark.SyncWalletRequest());
+      final resp = await sdk.listPayments(request: spark.ListPaymentsRequest());
+      return resp.payments
+          .where((p) => p.paymentType == spark.PaymentType.send)
+          .toList(growable: false);
+    }
+
+    return (hash) async {
+      final lista = await (snapshot ??= carregar());
+      return statusDaTentativa(lista, hash);
+    };
+  }
+
   Future<Map<String, dynamic>> checkPaymentStatus(String paymentHash) async {
     if (!_isInitialized || _sdk == null) {
-      return {'paid': false, 'error': 'SDK n�o inicializado'};
+      return {'paid': false, 'error': 'SDK nao inicializado'};
     }
 
     try {
@@ -785,33 +893,12 @@ class BreezProvider with ChangeNotifier {
         request: spark.ListPaymentsRequest(),
       );
 
-      final payments = resp.payments;
-
-      // Find payment by hash from lightning details
-      final payment = payments.firstWhere(
-        (p) =>
-            p.details is spark.PaymentDetails_Lightning &&
-            (p.details as spark.PaymentDetails_Lightning)
-                    .htlcDetails
-                    .paymentHash ==
-                paymentHash,
-        orElse: () => throw Exception('Payment not found'),
-      );
-
-      final isPaid = payment.status == spark.PaymentStatus.completed;
-      broLog('?? Payment $paymentHash status: ${payment.status}');
-
-      return {
-        'paid': isPaid,
-        'status': payment.status.name,
-        'amountSats': payment.amount.toString(),
-        'paymentHash': paymentHash,
-        'direction': payment.paymentType == spark.PaymentType.receive
-            ? 'receive'
-            : 'send',
-      };
+      // v971: a busca vive em `statusDaTentativa` (pura, testavel).
+      final resultado = statusDaTentativa(resp.payments, paymentHash);
+      broLog('Payment $paymentHash status: ${resultado['status']}');
+      return resultado;
     } catch (e) {
-      broLog('?? Erro checking payment: $e');
+      broLog('Erro checking payment: $e');
       return {'paid': false, 'error': e.toString()};
     }
   }
@@ -1225,13 +1312,18 @@ class BreezProvider with ChangeNotifier {
     }
   }
 
+  /// v991: o destinatário recebe o valor digitado; a taxa de rede, a taxa
+  /// BRIX e a reserva saem POR FORA. `totalDebitSats` é o que sai da carteira.
   Future<Map<String, dynamic>> prepareBrixManualPayment({
     required String destination,
-    required int totalSats,
+    required int amountSats,
     String? comment,
   }) async {
     if (!_isInitialized || _sdk == null) {
       return {'success': false, 'error': 'SDK não inicializado'};
+    }
+    if (amountSats <= 0) {
+      return {'success': false, 'error': 'Valor inválido'};
     }
     try {
       final parsed = await _sdk!.parse(input: destination);
@@ -1243,22 +1335,13 @@ class BreezProvider with ChangeNotifier {
       if (payRequest == null) {
         return {'success': false, 'error': 'Destino BRIX inválido'};
       }
-      final brixFeeSats = BrixRelayService.calculateBrixFee(totalSats);
-      final feeNetworkReserveSats = brixFeeSats > 0 ? 1 : 0;
-      final networkBudgetSats = totalSats - brixFeeSats - feeNetworkReserveSats;
-      if (networkBudgetSats <= 0) {
-        return {
-          'success': false,
-          'error': 'Valor insuficiente para cobrir as taxas'
-        };
-      }
       final prepared = await _sdk!
           .prepareLnurlPay(
             request: spark.PrepareLnurlPayRequest(
-              amount: BigInt.from(networkBudgetSats),
+              amount: BigInt.from(amountSats),
               payRequest: payRequest,
               comment: comment,
-              feePolicy: spark.FeePolicy.feesIncluded,
+              feePolicy: spark.FeePolicy.feesExcluded,
             ),
           )
           .timeout(const Duration(seconds: 30));
@@ -1272,11 +1355,11 @@ class BreezProvider with ChangeNotifier {
         'prepared': prepared,
         'invoice': invoice,
         'paymentHash': prepared.invoiceDetails.paymentHash,
-        'totalSats': totalSats,
-        'brixFeeSats': brixFeeSats,
-        'feeNetworkReserveSats': feeNetworkReserveSats,
+        ...BrixRelayService.valoresDoEnvioBrix(
+          amountSats: amountSats,
+          networkFeeSats: prepared.feeSats.toInt(),
+        ),
         'receiverSats': receiverSats,
-        'networkFeeSats': prepared.feeSats.toInt(),
       };
     } catch (e) {
       broLog('❌ Erro ao preparar envio BRIX: $e');
@@ -1336,6 +1419,31 @@ class BreezProvider with ChangeNotifier {
         'mayStillSucceed': isTimeout,
       };
     }
+  }
+
+  /// v939: classifica o erro do SDK para saldo insuficiente.
+  ///
+  /// Antes o filtro era `contains('balance')`, que transformava QUALQUER
+  /// erro citando "balance" em "saldo insuficiente" — inclusive falhas
+  /// de rede, de sync e de liquidez. Isso escondia a causa real (caso
+
+  ///
+  /// Função pura para poder ser testada sem SDK.
+  @visibleForTesting
+  static bool isInsufficientFundsError(String rawError) {
+    final e = rawError.toLowerCase();
+    return e.contains('insufficient') ||
+        e.contains('not enough funds') ||
+        e.contains('insufficientfunds');
+  }
+
+  /// v994: o servidor do Spark (CloudFront) recusa a saída do Tor — acontece
+  /// com o Orbot em modo VPN, que o app não consegue contornar.
+  static bool isTorBlockError(String rawError) {
+    final e = rawError.toLowerCase();
+    return e.contains('cloudfront') ||
+        (e.contains('403') && e.contains('request blocked')) ||
+        (e.contains('permissiondenied') && e.contains('awselb'));
   }
 
   static int preparedNetworkFeeSats(spark.PrepareSendPaymentResponse prepared) {
@@ -1430,6 +1538,24 @@ class BreezProvider with ChangeNotifier {
     );
   }
 
+  /// v969: decisao status -> resultado do pagamento. PURA e usada pelo
+  /// `_payInvoiceInner` ? o teste importa ESTA funcao, nao uma copia.
+  ///
+  /// `pending` = HTLC enviado, destinatario ainda nao revelou o preimage.
+  /// NAO e sucesso (o provedor nao recebeu) e NAO e falha definitiva (o
+  /// dinheiro pode liquidar). O chamador usa `pending` para nao pagar de novo.
+  static ({bool success, bool pending}) decidirResultadoDoPagamento(
+      String status) {
+    switch (status) {
+      case 'completed':
+        return (success: true, pending: false);
+      case 'pending':
+        return (success: false, pending: true);
+      default:
+        return (success: false, pending: false);
+    }
+  }
+
   Future<Map<String, dynamic>?> _payInvoiceInner(
     String bolt11, {
     int? amountSats,
@@ -1437,6 +1563,18 @@ class BreezProvider with ChangeNotifier {
     String? idempotencyKey,
     dynamic preparedPayment,
   }) async {
+    // v970: decodificar o bolt11 ANTES de qualquer coisa para ter o
+    // paymentHash em TODOS os retornos ? inclusive no timeout de 60s, que e
+    // o caso tipico de pagamento travado. Sem o hash, nada fica guardado e o
+    // proximo sync nao tem o que conferir (pagava de novo).
+    String? hashDoInvoice;
+    try {
+      final dec = await decodeInvoice(bolt11);
+      if (dec != null && dec['success'] == true) {
+        hashDoInvoice = dec['invoice']?['paymentHash'] as String?;
+      }
+    } catch (_) {}
+
     try {
       // Verificar se é Lightning Address ou LNURL
       final lowerInput = bolt11.toLowerCase();
@@ -1517,11 +1655,20 @@ class BreezProvider with ChangeNotifier {
         // ler o saldo". Antes, uma falha de rede no getBalance virava
         // currentBalance=0 e a mensagem dizia "você tem 0 sats" — confundindo
         // o usuário numa blip de rede (caso 27/11, Orbot em modo VPN).
+        // v939: a mensagem diz o valor REAL que falta, incluindo a taxa
+
+        // invoice (57.059) mas o pre-check exige invoice + taxa de rede.
+        // A folga entre o que ele tinha e o cobrado era exatamente a taxa
+        // da plataforma (2% = 1.108 sats). Se a taxa de rede passasse
+        // disso, falhava mesmo com saldo "suficiente".
+        //
         final balanceReadFailed = balanceInfo['ok'] == false;
         final errorMsg = balanceReadFailed
             ? 'Não foi possível ler o saldo da carteira agora. '
                 'Verifique sua conexão e tente novamente.'
-            : 'Saldo insuficiente. Você tem $currentBalance sats mas precisa de $requiredAmount sats';
+            : 'Saldo insuficiente. Você tem $currentBalance sats mas precisa de '
+                '$requiredAmount sats (inclui a taxa de rede). '
+                'Faltam ${requiredAmount - currentBalance} sats.';
         _setError(errorMsg);
         broLog('❌ $errorMsg');
         return {
@@ -1590,11 +1737,22 @@ class BreezProvider with ChangeNotifier {
                 'Timeout ao enviar pagamento (60s). A transação pode ainda estar em processamento.'),
           );
 
-      broLog('✅ Pagamento enviado!');
+      broLog('Pagamento enviado!');
       broLog('   Payment ID: ${resp.payment.id}');
       broLog('   Amount: ${resp.payment.amount} sats');
       broLog('   Status: ${resp.payment.status}');
 
+      // v968 [CRITICO]: `sendPayment` devolve o pagamento em `pending` quando
+      // o HTLC foi enviado mas o destinatario ainda nao revelou o preimage.
+      // Antes o codigo retornava `success: true` SEM olhar o status, e o
+      // chamador marcava a ordem como PAGA (ProviderPaymentGuard.markPaid).
+      //
+
+      // mas o app gravou "ordem marcada como PAGA" e o AutoPay passou a
+      // pular com "anti double-spend". O provedor trabalhou de graca.
+      //
+      // Agora: `pending` NAO e sucesso. Devolvemos `pending: true` para o
+      // chamador saber que o dinheiro esta em transito e NAO marcar como pago.
       String? paymentHash;
       // v823a: o PREIMAGE é a prova criptográfica do pagamento
       // (sha256(preimage) == payment_hash da invoice). Capturar para o
@@ -1612,6 +1770,46 @@ class BreezProvider with ChangeNotifier {
       }
       broLog(
           '🔑 Payment details type: ${resp.payment.details?.runtimeType}, method: ${resp.payment.method}, hash: $paymentHash, preimage: ${preimage != null ? 'capturado' : 'null'}');
+
+      // v968/v969 [CRITICO]: `sendPayment` devolve o pagamento em `pending`
+      // quando o HTLC foi enviado mas o destinatario ainda nao revelou o
+      // preimage. Antes o codigo retornava `success: true` SEM olhar o
+      // status, e o chamador marcava a ordem como PAGA.
+      //
+
+      // mas o app gravou "ordem marcada como PAGA" e o AutoPay passou a
+      // pular com "anti double-spend". O provedor trabalhou de graca.
+      //
+      // `pending` NAO e sucesso, mas tambem NAO e falha definitiva: usamos o
+      // MESMO contrato de "em transito" que o resto do app ja consome
+      // (`mayStillSucceed` + `TIMEOUT_PENDING` + `paymentHash`). Sem isso,
+      // a taxa da plataforma e a confirmacao manual buscavam uma invoice
+      // NOVA e pagavam em dobro se a primeira liquidasse depois.
+      final statusEnviado = resp.payment.status;
+      final decisao = BreezProvider.decidirResultadoDoPagamento(
+          statusEnviado.name);
+      if (!decisao.success) {
+        final emTransito = decisao.pending;
+        broLog('Pagamento NAO liquidou: status=$statusEnviado '
+            '(pending = HTLC em transito, aguardando preimage)');
+        return {
+          'success': false,
+          'pending': emTransito,
+          'mayStillSucceed': emTransito,
+          'errorType': emTransito ? 'TIMEOUT_PENDING' : null,
+          'error': emTransito
+              ? 'Pagamento em transito (HTLC enviado, aguardando confirmacao '
+                  'do destinatario). NAO pague outra invoice.'
+              : 'Pagamento falhou no relay: $statusEnviado',
+          'payment': {
+            'id': resp.payment.id,
+            'amount': resp.payment.amount.toString(),
+            'status': statusEnviado.toString(),
+            'paymentHash': paymentHash,
+            'preimage': preimage,
+          },
+        };
+      }
 
       // NOTIFICAR callback de pagamento enviado (para reconciliação automática)
       if (onPaymentSent != null) {
@@ -1636,12 +1834,18 @@ class BreezProvider with ChangeNotifier {
       String? errorType;
       bool mayStillSucceed = false;
 
-      // Detectar erros comuns e traduzir
-      if (errMsg.contains('insufficient') ||
-          errMsg.contains('Insufficient') ||
-          errMsg.contains('balance') ||
-          errMsg.contains('Balance')) {
+      // v939: filtro ESTREITADO. Antes era `contains('balance')`,
+      // que transformava QUALQUER erro citando "balance" em "saldo
+      // insuficiente" — inclusive falhas de rede, de sync e de
+      // liquidez que nada tinham a ver com o saldo do usuário.
+
+      // Agora só as formas que o SDK realmente usa para saldo curto.
+      if (BreezProvider.isInsufficientFundsError(errMsg)) {
         errMsg = 'Saldo insuficiente para este pagamento';
+      } else if (BreezProvider.isTorBlockError(errMsg)) {
+        errorType = 'TOR_BLOCKED';
+        errMsg =
+            'A carteira recusou a conexão pelo Tor/VPN (Orbot). Pause o Orbot só para pagar e tente de novo.';
       } else if (errMsg.contains('TimeoutException') ||
           errMsg.contains('timeout') ||
           errMsg.contains('Timeout')) {
@@ -1706,6 +1910,9 @@ class BreezProvider with ChangeNotifier {
         'originalError': e.toString(),
         'errorType': errorType,
         'mayStillSucceed': mayStillSucceed,
+        // v970: hash sempre presente, mesmo em timeout/erro. Sem ele o
+        // proximo sync nao tem o que conferir e paga de novo.
+        'payment': {'paymentHash': hashDoInvoice},
       };
     }
   }
@@ -1730,6 +1937,7 @@ class BreezProvider with ChangeNotifier {
             'amountSats': invoice.amountMsat != null
                 ? (invoice.amountMsat! ~/ BigInt.from(1000)).toString()
                 : null,
+            'amountMsat': invoice.amountMsat?.toString(),
             'expiry': invoice.expiry.toString(),
             // v622: timestamp de criação (segundos epoch) p/ detectar invoice expirado
             // no auto-pagamento e evitar retentar invoice vencido (bug da carol).
@@ -1746,9 +1954,86 @@ class BreezProvider with ChangeNotifier {
   }
 
   /// List payment history with full details
+  /// v979: `true` quando a ULTIMA chamada de [listPayments] conseguiu
+  /// falar com o SDK. `false` = erro ou SDK nao inicializado.
+  ///
+  /// ## Por que existe
+  ///
+  /// `listPayments()` devolve `[]` tanto para "carteira vazia" quanto para
+  /// "SDK nao inicializado" e "erro de rede". Quem decide dinheiro precisa
+  /// distinguir: lista vazia por erro NAO significa "nada foi pago".
+  /// v981: listagem COMPLETA para reconciliacao de dinheiro.
+  ///
+  /// ## Por que existe
+  ///
+  /// `listPayments()` usa `limit: 1000`. Comprador com mais de 1000
+  /// pagamentos: a ordem antiga some da lista, a tentativa local existe e a
+  /// decisao vira `pagarDeNovo` ? pagamento em dobro.
+  ///
+  /// Aqui: sync + `ListPaymentsRequest()` SEM limite (mesmo padrao do
+  /// `checkPaymentStatus`), sem mexer na listagem da carteira.
+  ///
+  /// Devolve `null` quando o historico NAO e confiavel (SDK fora, erro).
+  /// Lista vazia por erro nao pode virar "nada foi pago".
+  Future<List<Map<String, dynamic>>?> listarHistoricoCompleto() async {
+    if (!_isInitialized || _sdk == null) {
+      broLog('listarHistoricoCompleto: SDK nao inicializado');
+      return null;
+    }
+    try {
+      await _sdk!.syncWallet(request: spark.SyncWalletRequest());
+      final resp = await _sdk!.listPayments(
+        request: spark.ListPaymentsRequest(),
+      );
+      final out = <Map<String, dynamic>>[];
+      for (final p in resp.payments) {
+        String? paymentHash;
+        String? description;
+        String? preimage;
+        if (p.details is spark.PaymentDetails_Lightning) {
+          final d = p.details as spark.PaymentDetails_Lightning;
+          paymentHash = d.htlcDetails.paymentHash;
+          description = d.description;
+          preimage = d.htlcDetails.preimage;
+        } else if (p.details is spark.PaymentDetails_Spark) {
+          final d = p.details as spark.PaymentDetails_Spark;
+          description = d.invoiceDetails?.description;
+          paymentHash = p.id;
+        }
+        out.add({
+          'type': p.paymentType.toString().contains('receive')
+              ? 'received'
+              : 'sent',
+          'status': p.status.name,
+          'amountSats': p.amount.toInt(),
+          'paymentHash': paymentHash,
+          'description': description ?? '',
+          'preimage': preimage,
+        });
+      }
+      return out;
+    } catch (e) {
+      broLog('listarHistoricoCompleto falhou: $e');
+      return null;
+    }
+  }
+
+  /// v980: sincroniza a carteira antes de listar, para o historico nao vir
+  /// cortado. `listPayments` sozinho nao faz sync.
+  Future<void> syncWalletForReconcile() async {
+    if (!_isInitialized || _sdk == null) return;
+    try {
+      await _sdk!.syncWallet(request: spark.SyncWalletRequest());
+    } catch (_) {}
+  }
+
+  bool _lastListPaymentsOk = false;
+  bool get lastListPaymentsOk => _lastListPaymentsOk;
+
   Future<List<Map<String, dynamic>>> listPayments() async {
     if (!_isInitialized || _sdk == null) {
-      broLog('⚠️ listPayments: SDK não inicializado');
+      broLog('listPayments: SDK nao inicializado');
+      _lastListPaymentsOk = false;
       return [];
     }
 
@@ -1919,17 +2204,33 @@ class BreezProvider with ChangeNotifier {
           // nao da para provar de onde veio um recebimento.
           final pre = p['preimage'] as String?;
           broLog('[PAY-TRACE] ${dt.toIso8601String()} ${p['amountSats']} sats '
+              'status=${p['status']} fees=${p['fees']} '
               'sparkId=${p['sparkId'] ?? "?"} htlc=${p['paymentHash'] ?? "?"} '
               'invoiceHash=$invHash preimage=${pre ?? "?"} '
+              'desc="${p['description'] ?? ""}"');
+        }
+        // v989: recebimentos das últimas 48h, para cruzar com envio falhado.
+        for (final p in result) {
+          if (p['direction'] != 'incoming') continue;
+          final ms = tsMsOf(p);
+          if (ms <= 0) continue;
+          final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+          if (!dt.isAfter(cutoff)) continue;
+          broLog('[PAY-TRACE] RECEBIDO ${dt.toIso8601String()} '
+              '${p['amountSats']} sats status=${p['status']} '
+              'method=${p['method']} internal=${p['internalConversion']} '
+              'sparkId=${p['sparkId'] ?? "?"} hash=${p['paymentHash'] ?? "?"} '
               'desc="${p['description'] ?? ""}"');
         }
       } catch (e) {
         broLog('[PAY-TRACE] ERRO no dump: $e');
       }
 
+      _lastListPaymentsOk = true;
       return result;
     } catch (e) {
-      broLog('❌ Erro ao listar pagamentos: $e');
+      broLog('Erro ao listar pagamentos: $e');
+      _lastListPaymentsOk = false;
       return [];
     }
   }
@@ -1994,7 +2295,7 @@ class BreezProvider with ChangeNotifier {
       // Storage dir
       final appDir = await getApplicationDocumentsDirectory();
       final userDirSuffix = pubkey != null ? '_${pubkey.substring(0, 8)}' : '';
-      final storageDir = '${appDir.path}/breez_spark$userDirSuffix';
+      final storageDir = '${appDir.path}/${AppConfig.breezDirPrefix}$userDirSuffix';
       diagnostics['storageDir'] = storageDir;
 
       // Verificar se diretório existe

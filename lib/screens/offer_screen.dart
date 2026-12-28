@@ -1,5 +1,5 @@
-﻿import 'dart:convert';
-import 'dart:io';
+﻿import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,6 +8,7 @@ import '../services/bitcoin_price_service.dart';
 import '../services/nostr_service.dart';
 import '../services/nostr_order_service.dart';
 import '../services/content_moderation_service.dart';
+import '../utils/image_compress.dart';
 
 /// Tela para criar uma oferta de produto ou servico
 class OfferScreen extends StatefulWidget {
@@ -743,21 +744,15 @@ class _OfferScreenState extends State<OfferScreen> {
 
   /// Converte fotos para base64 (comprimidas)
   Future<List<String>> _photosToBase64() async {
-    final result = <String>[];
+    final fotos = <Uint8List>[];
     for (final photo in _selectedPhotos) {
       try {
-        final bytes = await photo.readAsBytes();
-        // Limitar a 200KB
-        if (bytes.length <= 200 * 1024) {
-          result.add(base64Encode(bytes));
-        } else {
-          broLog('⚠️ Foto muito grande: ${bytes.length} bytes, ignorando');
-        }
+        fotos.add(await photo.readAsBytes());
       } catch (e) {
         broLog('⚠️ Erro ao converter foto: $e');
       }
     }
-    return result;
+    return fotosDaOfertaEmBase64(fotos);
   }
 
   Widget _buildNostrInfo() {

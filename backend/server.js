@@ -1,3 +1,8 @@
+// v949: registro de crash ANTES de qualquer outro require. Sem isso, um
+// erro no boot de outro modulo derruba o processo sem deixar rastro.
+const crashLog = require('./services/crashLogService');
+crashLog.install();
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -6,7 +11,7 @@ const cron = require('node-cron');
 const rateLimit = require('express-rate-limit');
 
 // Middleware de autenticação Nostr (NIP-98)
-const { requireAuth, optionalAuth } = require('./middleware/verifyNip98Auth');
+const { requireAuth } = require('./middleware/verifyNip98Auth');
 
 // Rotas
 const ordersRoutes = require('./routes/orders');
@@ -135,6 +140,8 @@ app.get('/health', generalLimiter, (req, res) => {
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     watchtower: watchtower.getStatus(),
+    // v949: ultima queda registrada (null se nunca caiu).
+    lastCrash: crashLog.getLastCrashSummary(),
   });
 });
 
@@ -162,6 +169,8 @@ app.use('/collateral', requireAuth, collateralRoutes);
 app.use('/escrow', requireAuth, escrowRoutes);
 app.use('/agent', requireAuth, agentRoutes);
 app.use('/push', requireAuth, pushRoutes);
+// v996 [DINHEIRO]: fatura da taxa quando o coinos bloqueia o Tor do app.
+app.use('/platform-fee', requireAuth, require('./routes/platform_fee')());
 // Cofre HODL (garantia real do provedor). Sem VAULT_WALLET_MNEMONIC o serviço
 // responde 503 e o resto funciona normal. O watchtower é a fonte de pendências
 // pra liberação automática.
@@ -190,18 +199,19 @@ app.get('/canonical/:orderId', watchtowerReadLimiter, (req, res) => {
 // Auth NIP-98: quem consulta as “minhas” deve assinar como provedor.
 app.get('/watchtower/available-orders', watchtowerReadLimiter, requireAuth, (req, res) => {
   const provider = req.query.provider ? String(req.query.provider) : null;
-  // Se provider tiver formato inválido (não hex 64), tratamos como público.
-  const isHex64 = provider && /^[0-9a-f]{64}$/.test(provider);
-  if (provider && !isHex64) return res.status(400).json({ error: 'provider invalid' });
-  const list = watchtower.getAvailableOrdersSnapshot(isHex64 ? provider : null);
+  if (provider && !/^[0-9a-f]{64}$/.test(provider)) {
+    return res.status(400).json({ error: 'provider invalid' });
+  }
+  if (provider && provider !== req.verifiedPubkey) {
+    return res.status(403).json({ error: 'Cannot view another provider\'s orders' });
+  }
+  const list = watchtower.getAvailableOrdersSnapshot(provider ? req.verifiedPubkey : null);
   res.json({ orders: list, ts: Math.floor(Date.now() / 1000) });
 });
 // v688: canal redundante do billCode (blob NIP-44 via backend+FCM quando os
 // relays falham no aparelho do comprador — caso 72d248d8). O blob é ciphertext
 // inútil pra terceiros e o pareamento é validado no watchtower.
-// v747 (auditoria B3): optionalAuth passivo — quem assina ganha verifiedPubkey;
-// a EXIGÊNCIA fica na rota via BILLCODE_FALLBACK_AUTH=optional|required.
-app.use('/', optionalAuth, require('./routes/billcode_fallback')(watchtower));
+app.use('/', require('./routes/billcode_fallback')(watchtower));
 
 // Job para verificar ordens expiradas (roda a cada 5 minutos)
 cron.schedule('*/5 * * * *', async () => {

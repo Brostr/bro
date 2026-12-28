@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../l10n/app_localizations.dart';
 import 'package:provider/provider.dart';
 import '../providers/order_provider.dart';
+import '../utils/provider_credit.dart';
 import '../models/order.dart';
 import '../config.dart';
 import '../services/export_service.dart';
@@ -38,19 +39,37 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
 
   List<Order> _getCompletedOrders(OrderProvider orderProvider) {
     // Filtrar ordens completadas por este provedor
+    // v893: incluir 'disputed' — disputa encerrada é terminal e precisa
+    // aparecer no histórico. Antes só completed/liquidated, então uma ordem
+
     return orderProvider.orders.where((order) {
-      return order.providerId == widget.providerId && 
-             (order.status == 'completed' || order.status == 'liquidated');
+      // v935: disputa resolvida agora volta a 'completed'/'cancelled' (o
+      // status publicado segue o desfecho). O que identifica uma ordem
+      // mediada e o metadata, nao o status. 'disputed' continua aceito para
+      // ordens antigas gravadas pela v893.
+      final wasDisputed = order.metadata?['wasDisputed'] == true ||
+          order.metadata?['disputeResolvedAt'] != null ||
+          order.metadata?['resolutionOutcome'] != null;
+      return order.providerId == widget.providerId &&
+          (order.status == 'completed' ||
+              order.status == 'liquidated' ||
+              order.status == 'disputed' ||
+              (wasDisputed && order.status == 'cancelled'));
     }).toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt)); // Mais recentes primeiro
   }
+
+  // O CSV de ordens mantém a seleção histórica. O encerramento da
+  // ordem por si só não comprova que houve ganho na carteira.
+  bool _closed(Order order) =>
+      order.status == 'completed' || order.status == 'liquidated';
 
   // Exportar ordens concluídas em CSV (pedido do usuário Roberto, out/2026) —
   // data, valor fiat (BRL), preço BTC da ordem, sats e USD aproximado.
   Future<void> _exportCompletedOrders() async {
     try {
       final orderProvider = context.read<OrderProvider>();
-      final orders = _getCompletedOrders(orderProvider);
+      final orders = _getCompletedOrders(orderProvider).where(_closed).toList();
       if (!mounted) return;
       if (orders.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -98,19 +117,20 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
             return _buildEmptyView(l);
           }
 
-          // Calcular estatísticas
-          final totalEarned = completedOrders.fold<double>(
-            0.0,
-            (sum, order) => sum + (order.amount * AppConfig.providerFeePercent),
+          // Mostrar todo o histórico. Somar em reais só créditos em BRL.
+          final closed = completedOrders.where(_closed);
+          final count = closed.where((o) =>
+              countsAsProviderCompletion(o.status, o.metadata)).length;
+          final brlOrders = closed.where((o) =>
+              hasProviderCredit(o.metadata) && o.currency.toUpperCase() == 'BRL');
+          final totalVolume = brlOrders.fold<double>(
+            0.0, (sum, order) => sum + order.amount,
           );
-          final totalVolume = completedOrders.fold<double>(
-            0.0,
-            (sum, order) => sum + order.amount,
-          );
+          final totalEarned = totalVolume * AppConfig.providerFeePercent;
 
           return Column(
             children: [
-              _buildStatsCard(completedOrders.length, totalEarned, totalVolume, l),
+              _buildStatsCard(count, totalEarned, totalVolume, l),
               Expanded(
                 child: RefreshIndicator(
                   onRefresh: _refreshOrders,
@@ -273,10 +293,41 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
   }
 
   Widget _buildOrderCard(Order order, AppLocalizations l) {
+    final credited = _closed(order) && hasProviderCredit(order.metadata);
+    final currency = order.currency.toUpperCase();
+    final symbol = currency == 'BRL' ? r'R$' : currency;
     final earnedAmount = order.amount * AppConfig.providerFeePercent;
     final completedDate = _formatDate(order.createdAt);
     final isLiquidated = order.status == 'liquidated';
-    final statusColor = isLiquidated ? Colors.purple : Colors.green;
+    // v893: disputa encerrada tem cor e rótulo próprios. Antes caía no verde
+    // de "concluída" ou, pior, aparecia como "cancelled" (rótulo de ordem
+    // abandonada) numa ordem resolvida por mediação.
+    // v935: o rotulo vem do DESFECHO (metadata), nao do status. Uma ordem
+    // mediada agora tem status 'completed'/'cancelled'; sem isso ela
+    // apareceria como "ganho" ou "cancelada" em vez de "Resolvida por
+    // mediacao". 'disputed' continua coberto (ordens gravadas pela v893).
+    final resolutionOutcome = order.metadata?['resolutionOutcome'] as String?;
+    final wasDisputed = order.metadata?['wasDisputed'] == true ||
+        order.metadata?['disputeResolvedAt'] != null ||
+        resolutionOutcome != null;
+    final isDisputed = order.status == 'disputed' || wasDisputed;
+    // v936: separa disputa ABERTA de disputa RESOLVIDA.
+    //
+    // Antes, toda ordem com wasDisputed caia em "Resolvida por mediacao" ?
+    // inclusive disputa em andamento, que ainda nao tem desfecho. O provedor
+    // lia "resolvida" numa ordem que a mediadora ainda estava analisando.
+    //
+    // `resolutionOutcome` so existe depois da resolucao. Sem ele e com
+    // status 'disputed' = disputa aberta.
+    final isDisputeOpen = order.status == 'disputed' && resolutionOutcome == null;
+    final statusColor = isDisputed
+        ? Colors.orange
+        : (isLiquidated ? Colors.purple : Colors.green);
+    final statusLabel = isDisputeOpen
+        ? l.t('prov_hist_status_dispute_open')
+        : (isDisputed
+            ? l.t('prov_hist_status_disputed')
+            : (isLiquidated ? 'Auto ⚡' : l.t(credited ? 'prov_hist_earning' : 'prov_hist_status_completed')));
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -296,7 +347,9 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
                 Row(
                   children: [
                     Icon(
-                      isLiquidated ? Icons.bolt : Icons.check_circle,
+                      isDisputed
+                          ? Icons.gavel
+                          : (isLiquidated ? Icons.bolt : Icons.check_circle),
                       color: statusColor,
                       size: 20,
                     ),
@@ -347,7 +400,7 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      (() { final c = order.currency.toUpperCase(); final s = c == 'BRL' ? r'R$' : c; return '$s ${order.amount.toStringAsFixed(2)}'; })(),
+                      '$symbol ${order.amount.toStringAsFixed(2)}',
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 18,
@@ -367,17 +420,18 @@ class _ProviderOrderHistoryScreenState extends State<ProviderOrderHistoryScreen>
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
                       Text(
-                        isLiquidated ? 'Auto ⚡' : l.t('prov_hist_earning'),
+                        statusLabel,
                         style: TextStyle(color: statusColor, fontSize: 10),
                       ),
-                      Text(
-                        (() { final c = order.currency.toUpperCase(); final s = c == 'BRL' ? r'R$' : c; return '$s ${earnedAmount.toStringAsFixed(2)}'; })(),
-                        style: TextStyle(
-                          color: statusColor,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
+                      if (credited)
+                        Text(
+                          '$symbol ${earnedAmount.toStringAsFixed(2)}',
+                          style: TextStyle(
+                            color: statusColor,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
-                      ),
                     ],
                   ),
                 ),

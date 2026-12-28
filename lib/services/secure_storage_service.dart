@@ -1,5 +1,6 @@
 ﻿import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'secure_storage_factory.dart';
 import 'package:bro_app/services/api_service.dart';
 import 'package:flutter/foundation.dart';
 
@@ -15,14 +16,7 @@ import 'package:flutter/foundation.dart';
 /// - Tokens de autenticação
 /// - Dados financeiros sensíveis
 class SecureStorageService {
-  static const _storage = FlutterSecureStorage(
-    aOptions: AndroidOptions(
-      encryptedSharedPreferences: true,
-    ),
-    iOptions: IOSOptions(
-      accessibility: KeychainAccessibility.first_unlock,
-    ),
-  );
+  static final _storage = SecureStorageFactory.create();
 
   // Keys de armazenamento
   static const String _nostrPrivateKey = 'nostr_private_key';

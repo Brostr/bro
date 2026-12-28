@@ -9,6 +9,7 @@ import 'package:bro_app/services/push_diag.dart';
 import 'package:dio/dio.dart';
 import 'storage_service.dart';
 import 'nostr_service.dart';
+import 'nip98_signer.dart';
 import 'pix_decoder_service.dart';
 import 'boleto_decoder_service.dart';
 import 'bitcoin_price_service.dart';
@@ -36,8 +37,32 @@ class ApiService {
   /// v270: Expor Dio para que EscrowService possa reusar (com NIP-98 auth)
   Dio get dio => _dio;
 
-  String _sha256Hex(List<int> bytes) =>
-      _crypto.sha256.convert(bytes).toString();
+  /// Tags do evento de autenticação do backend (NIP-98, kind 22242).
+  ///
+  /// v566: `payload` liga o evento ao corpo. v1002: `nonce` deixa cada
+  /// pedido único — dois registros iguais no mesmo segundo tinham o mesmo id
+  /// e o backend recusava o segundo como replay (401).
+  @visibleForTesting
+  static List<List<String>> tagsDeAutenticacao(
+      String url, String metodo, Object? dados) {
+    final tags = <List<String>>[
+      ['u', url],
+      ['method', metodo],
+    ];
+    final m = metodo.toUpperCase();
+    if (dados != null &&
+        (m == 'POST' || m == 'PUT' || m == 'PATCH' || m == 'DELETE')) {
+      try {
+        final corpo = dados is String ? dados : json.encode(dados);
+        tags.add([
+          'payload',
+          _crypto.sha256.convert(utf8.encode(corpo)).toString(),
+        ]);
+      } catch (_) {/* if encoding fails, skip payload tag — server is lenient */}
+    }
+    tags.add(nip98Nonce());
+    return tags;
+  }
 
   Future<void> init() async {
     // v536: SEMPRE usar AppConfig.defaultBackendUrl (vem de env.json no build).
@@ -78,24 +103,11 @@ class ApiService {
         if (privateKey != null) {
           final publicKey = _nostrService.publicKey!;
 
-          // v566: bind auth event to body via NIP-98 payload tag
-          final tags = <List<String>>[
-            ['u', '${options.baseUrl}${options.path}'],
-            ['method', options.method],
-          ];
-          final method = options.method.toUpperCase();
-          if (options.data != null && (method == 'POST' || method == 'PUT' || method == 'PATCH' || method == 'DELETE')) {
-            try {
-              String bodyStr;
-              if (options.data is String) {
-                bodyStr = options.data as String;
-              } else {
-                bodyStr = json.encode(options.data);
-              }
-              final hash = _sha256Hex(utf8.encode(bodyStr));
-              tags.add(['payload', hash]);
-            } catch (_) {/* if encoding fails, skip payload tag — server is lenient */}
-          }
+          final tags = tagsDeAutenticacao(
+            '${options.baseUrl}${options.path}',
+            options.method,
+            options.data,
+          );
 
           // Criar token JWT simplificado baseado em Nostr
           final authEvent = _nostrService.createEvent(

@@ -29,13 +29,104 @@ class AppConfig {
   // BACKEND API
   // ============================================
 
+  // ============================================
+  // AMBIENTE DE TESTE LOCAL (Opção C)
+  // ============================================
+  // Build de teste aponta para o PC (relay Docker + backend local).
+  // NUNCA ligar em build de produção: `TEST_ENV` só é definido no
+  // comando de build de teste (`--dart-define=TEST_ENV=true`).
+  //
+  // Com TEST_ENV=true:
+  //   - relays = só o relay local (nenhum relay público é tocado)
+  //   - backend = backend local (nenhum push real é enviado)
+  //   - storage = prefixo "test_" (não colide com dados de produção)
+  static const bool testEnv = bool.fromEnvironment('TEST_ENV');
+
+  /// Relay Nostr local (ex: ws://192.168.1.6:7999)
+  static const String testRelayUrl =
+      String.fromEnvironment('TEST_RELAY_URL', defaultValue: '');
+
+  /// Backend local (ex: http://192.168.1.6:3999)
+  static const String testBackendUrl =
+      String.fromEnvironment('TEST_BACKEND_URL', defaultValue: '');
+
   /// URL do backend — HARDCODED para evitar bugs de env var mal-configurada.
   /// v538: logs da Carol provaram que Codemagic estava injetando
   /// http://10.0.2.2:3002 (emulador Android) via $BACKEND_URL. Agora eh
   /// sempre https://api.brostr.app em release.
   ///
   /// Para desenvolvimento local, edite este arquivo localmente (nao commite).
-  static const String defaultBackendUrl = 'https://api.brostr.app';
+  static const String defaultBackendUrl = testEnv && testBackendUrl != ''
+      ? testBackendUrl
+      : 'https://api.brostr.app';
+
+  // ============================================
+  // RELAYS NOSTR
+  // ============================================
+  // Fonte única de verdade. Antes cada serviço tinha a sua cópia da lista
+  // (7 lugares), e um override de teste teria que ser repetido em todos.
+  //
+  // Em TEST_ENV=true TODAS as listas viram só o relay local — nenhum relay
+  // público é tocado (nem para leitura).
+
+  /// Relays das ordens (kind 30078-30081). Espelhado em
+  /// NostrOrderService._relaysPadrao, OrderRealtimeService._relays,
+  /// background_notification_service._relays e RelayService.orderRelays.
+  static const List<String> _prodOrderRelays = [
+    'wss://apexcord.duckdns.org',
+    'wss://bro-relay2.fly.dev',
+    'wss://relay.primal.net',
+    'wss://relay.damus.io',
+    'wss://nos.lol',
+  ];
+
+  /// Relays de fallback (leitura de emergência quando os principais falham).
+  static const List<String> _prodFallbackRelays = [
+    'wss://relay.nostr.band',
+    'wss://nostr.mom',
+  ];
+
+  /// Relays de perfil (kind 0) e da tela de gestão de relays.
+  static const List<String> _prodProfileRelays = [
+    'wss://apexcord.duckdns.org',
+    'wss://bro-relay2.fly.dev',
+    'wss://relay.primal.net',
+    'wss://relay.damus.io',
+    'wss://relay.nostr.band',
+    'wss://nos.lol',
+    'wss://relay.snort.social',
+    'wss://nostr.wine',
+  ];
+
+  /// Relays padrão legados (RelayService.defaultRelays).
+  static const List<String> _prodDefaultRelays = [
+    'wss://relay.damus.io',
+    'wss://relay.nostr.band',
+    'wss://nos.lol',
+    'wss://relay.snort.social',
+    'wss://nostr.wine',
+    'wss://relay.primal.net',
+  ];
+
+  static List<String> get orderRelays =>
+      testEnv && testRelayUrl != '' ? [testRelayUrl] : _prodOrderRelays;
+
+  static List<String> get fallbackRelays =>
+      testEnv && testRelayUrl != '' ? const [] : _prodFallbackRelays;
+
+  static List<String> get profileRelays =>
+      testEnv && testRelayUrl != '' ? [testRelayUrl] : _prodProfileRelays;
+
+  static List<String> get defaultRelays =>
+      testEnv && testRelayUrl != '' ? [testRelayUrl] : _prodDefaultRelays;
+
+  /// Prefixo das chaves de SharedPreferences. Em TEST_ENV os dados de teste
+  /// ficam separados dos dados de produção no mesmo aparelho.
+  static String get prefsPrefix => testEnv ? 'test_' : '';
+
+  /// Prefixo do diretório da carteira Breez. Em TEST_ENV a carteira de teste
+  /// fica em `breez_spark_test_<pubkey8>` — nunca colide com a de produção.
+  static String get breezDirPrefix => testEnv ? 'breez_spark_test' : 'breez_spark';
 
   // ============================================
   // BREEZ SDK (Lightning Network)
@@ -99,6 +190,39 @@ class AppConfig {
 
   /// Taxa total cobrada do usuário (5%)
   static const double totalFeePercent = providerFeePercent + platformFeePercent;
+
+  /// v952: tolerância de validação da invoice do provedor.
+  ///
+  /// `order_status_screen` e `main.dart` aceitam invoice até
+  /// `expectedWithFee * invoiceToleranceFactor`. O `committedSats` precisa
+  /// travar pelo menos esse valor, senão o comprador gasta a diferença em
+  /// outra ordem e o pagamento ao Bro falha no pré-check.
+  ///
+  /// Fonte única: se a tolerância mudar, muda aqui e nos dois validadores.
+  static const double invoiceToleranceFactor = 1.03;
+
+  /// v952: piso fixo da reserva para a taxa de rede.
+  ///
+  /// A taxa Lightning tem componente fixo. Numa ordem de R$ 10 (~2.300
+  /// sats) o percentual sozinho não cobre. 250 sats cobre a taxa fixa das
+  /// ordens pequenas; para ordens grandes o percentual domina.
+  static const int networkFeeReserveFloorSats = 250;
+
+  /// v952: reserva percentual para a taxa de rede (1% do teto).
+  ///
+  /// Cobre ordens grandes onde o piso fixo é irrelevante. Calibrar com a
+  /// taxa real (`Payment.fees`) de 5-10 pagamentos de tamanhos diferentes.
+  static const double networkFeeReservePercent = 0.01;
+
+  /// v1008 [D7]: piso da reserva de rede da TAXA da plataforma.
+  ///
+  /// A taxa da ordem (2%) é um segundo pagamento Lightning, com taxa de rede
+  /// própria. Sem reservar esse custo, o comprador confirma a ordem com o
+  /// saldo exato da invoice e a taxa falha por saldo insuficiente (medido em
+  /// 15/12: taxa de 2 sats, rede de 3 sats, saldo 2). O piso de 250 sats do
+  /// pagamento principal é grande demais para uma taxa de 1-2 sats; 10 sats
+  /// cobre a rede observada (3-4 sats) com margem.
+  static const int feeNetworkReserveFloorSats = 10;
 
   /// Endereço Lightning da plataforma para receber taxas (2%)
   /// Definido via env.json (PLATFORM_LIGHTNING_ADDRESS)

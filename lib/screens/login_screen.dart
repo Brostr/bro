@@ -892,6 +892,22 @@ class _LoginScreenState extends State<LoginScreen> {
       );
 
       _nostrService.setKeys(privateKey, publicKey);
+
+      // v983 [B5]: comecar a ler o DISCO agora, em paralelo.
+      //
+      // Medido no build 985: a lista do disco aparecia aos 5,3 s (meta 2 s).
+      // A leitura so comecava DEPOIS do perfil (5 s de timeout) e da
+      // inicializacao do Breez (15 s de timeout) - nenhum dos dois e
+      // necessario para LISTAR as ordens. As chaves ja estao setadas acima,
+      // que e o unico prerequisito (NIP-44 usa a privkey).
+      final orderProviderEarly = context.read<OrderProvider>();
+      final discoFuture = orderProviderEarly
+          .loadOrdersForUser(publicKey)
+          .timeout(const Duration(seconds: 30), onTimeout: () {
+        broLog('v983 [B5]: loadOrdersForUser estourou 30s - entrando mesmo assim');
+      }).catchError((Object e) {
+        broLog('v983 [B5]: loadOrdersForUser falhou ($e) - entrando mesmo assim');
+      });
       
       // AGORA salvar a seed vinculada ao pubkey correto
       // Isso garante que NIP-06 mantenha identidade Nostr + carteira Bitcoin vinculadas
@@ -971,6 +987,7 @@ class _LoginScreenState extends State<LoginScreen> {
               );
               // v751: history fetcher junto (senão FeeReconcile adia pra sempre)
               PlatformFeeService.setWalletHistoryFetcher(() => breezProvider.getAllPayments());
+              PlatformFeeService.setInvoiceDecoder(breezProvider.decodeInvoice);
               broLog('💼 PlatformFeeService callback configurado');
             }
           } else {
@@ -991,6 +1008,7 @@ class _LoginScreenState extends State<LoginScreen> {
               );
               // v751: history fetcher junto (senão FeeReconcile adia pra sempre)
               PlatformFeeService.setWalletHistoryFetcher(() => breezProvider.getAllPayments());
+              PlatformFeeService.setInvoiceDecoder(breezProvider.decodeInvoice);
               broLog('💼 PlatformFeeService callback configurado');
             }
             
@@ -1009,22 +1027,11 @@ class _LoginScreenState extends State<LoginScreen> {
         }
       }
 
-      // Carregar ordens do usuário
+      // v983 [B5]: o disco ja foi disparado la em cima (junto com as chaves).
+      // Aqui so esperamos - o tempo de leitura se sobrepoe ao de rede/carteira.
       if (mounted) {
         setState(() => _statusMessage = AppLocalizations.of(context).t('login_loading_history'));
-        final orderProvider = context.read<OrderProvider>();
-        // v684: TIMEOUT — sem isso, relay lento/travado deixava o login preso
-        // no "aguardando" para sempre; o usuário matava o app e, na confusão,
-        // podia acabar com outra identidade (caso real: Fábio, 30/out). As
-        // chaves já foram salvas acima — o histórico completa no sync do home.
-        try {
-          await orderProvider.loadOrdersForUser(publicKey)
-              .timeout(const Duration(seconds: 30), onTimeout: () {
-            broLog('⏰ v684: loadOrdersForUser estourou 30s — entrando mesmo assim (sync continua no home)');
-          });
-        } catch (e) {
-          broLog('⚠️ v684: loadOrdersForUser falhou ($e) — entrando mesmo assim');
-        }
+        await discoFuture;
         broLog('✅ Ordens carregadas para ${publicKey.substring(0, 8)}...');
       }
 

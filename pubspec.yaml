@@ -1,7 +1,7 @@
 name: bro_app
 description: "Bro - Plataforma P2P para pagamento de contas com Bitcoin via Lightning Network"
 publish_to: 'none'
-version: 1.0.134+888
+version: 1.0.134+1028
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -69,8 +69,9 @@ dependencies:
   workmanager: ^0.9.0
   
   # Firebase (push notifications for offline BRIX receiving)
-  firebase_core: ^3.12.1
-  firebase_messaging: ^15.2.4
+  # 16.7+: suporte a UIScene no iOS (o 15.x perdia o APNs). 17.x exige SwiftPM (Firebase iOS 13 fora do CocoaPods).
+  firebase_core: ^4.14.0
+  firebase_messaging: ^16.7.0
   
   # Version & URL
   package_info_plus: ^8.0.0
@@ -80,6 +81,7 @@ dependencies:
   # packages/flutter_socks_proxy/lib/http_impl.dart.
   flutter_socks_proxy:
     path: packages/flutter_socks_proxy
+  cryptography: ^2.9.0
 
 dev_dependencies:
   flutter_test:
@@ -104,6 +106,9 @@ flutter_launcher_icons:
 
 flutter:
   uses-material-design: true
+  config:
+    # Flutter 3.44+ liga o SwiftPM sozinho; ficamos no CocoaPods dos builds que funcionam.
+    enable-swift-package-manager: false
   
   assets:
     - assets/images/

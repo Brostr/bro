@@ -165,6 +165,21 @@ class CollateralTier {
     
     return null; // Valor acima do suportado
   }
+
+  /// v995: maior tier, até o escolhido, que o saldo cobre (10% de tolerância).
+  static CollateralTier? tierCoberto(
+    List<CollateralTier> tiers,
+    String tierEscolhidoId,
+    int saldoSats,
+  ) {
+    final escolhido = tiers.indexWhere((t) => t.id == tierEscolhidoId);
+    for (var i = escolhido; i >= 0; i--) {
+      if (saldoSats >= (tiers[i].requiredCollateralSats * 0.90).round()) {
+        return tiers[i];
+      }
+    }
+    return null;
+  }
 }
 
 /// Modelo de garantia bloqueada do provedor

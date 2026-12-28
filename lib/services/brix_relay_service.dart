@@ -13,6 +13,7 @@ import 'package:bro_app/services/brix_service.dart';
 import 'package:bro_app/services/api_service.dart';
 import 'package:bro_app/services/storage_service.dart';
 import 'package:bro_app/services/secure_storage_service.dart';
+import 'package:bro_app/services/secure_storage_factory.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:bro_app/services/push_diag.dart';
 import 'package:bro_app/services/platform_fee_service.dart';
@@ -317,7 +318,7 @@ class BrixRelayService {
     // nao eram realmente imediatos — o integrador apontou).
     final delay = immediate ? Duration.zero : _nextPollDelay();
     _pollTimer = Timer(delay, () async {
-      // v887 [BLOQUEADOR 1]: reagendar SEMPRE, mesmo se _poll() lan?ar.
+      // v887 [BLOQUEADOR 1]: reagendar SEMPRE, mesmo se _poll() lançar.
       // Antes, uma exce??o em _retryPendingOutgoingFees (fora do try/catch do
       // _pollInner) matava a cadeia de timers e o poll parava de vez —
       // parando claim offline e captura de invoice request até o próximo
@@ -722,10 +723,7 @@ class BrixRelayService {
     return true;
   }
 
-  static const _secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
-  );
+  static final _secureStorage = SecureStorageFactory.create();
   static const _brixPaymentsKey = 'brix_received_payments';
   static bool _migrated = false;
   static Future<void> _brixStorageQueue = Future.value();
@@ -822,6 +820,28 @@ class BrixRelayService {
     return calculated < 1 ? 1 : calculated;
   }
 
+  /// v991: envio BRIX com taxas POR FORA — o destinatário recebe
+  /// `amountSats`; a carteira debita valor + rede + taxa BRIX + 1 sat de
+  /// reserva para a rede da cobrança dessa taxa.
+  static Map<String, int> valoresDoEnvioBrix({
+    required int amountSats,
+    required int networkFeeSats,
+  }) {
+    final brixFeeSats = calculateBrixFee(amountSats);
+    // v1008 [D7]: a reserva de 1 sat não cobria a rede da cobrança da taxa
+    // (medido 06/12: taxa de 1 sat custou 3 sats de rede). 4 sats cobre os 3
+    // observados com 1 sat de margem.
+    final feeNetworkReserveSats = brixFeeSats > 0 ? 4 : 0;
+    return {
+      'amountSats': amountSats,
+      'brixFeeSats': brixFeeSats,
+      'feeNetworkReserveSats': feeNetworkReserveSats,
+      'networkFeeSats': networkFeeSats,
+      'totalDebitSats':
+          amountSats + networkFeeSats + brixFeeSats + feeNetworkReserveSats,
+    };
+  }
+
   static Future<Map<String, Map<String, dynamic>>>
       getSettledOutgoingFees() async {
     try {
@@ -848,6 +868,24 @@ class BrixRelayService {
     } catch (_) {
       return <String, Map<String, dynamic>>{};
     }
+  }
+
+  /// v989: hashes das taxas BRIX de envio, liquidadas E pendentes. A carteira
+  /// usa para não listar a taxa como "Enviado" avulso (ela aparece dentro do
+  /// envio BRIX que a gerou).
+  static Future<Set<String>> getOutgoingFeePaymentHashes() async {
+    final hashes = <String>{};
+    final fontes = [
+      await getSettledOutgoingFees(),
+      await _getPendingOutgoingFees(),
+    ];
+    for (final fonte in fontes) {
+      for (final taxa in fonte.values) {
+        final hash = taxa['feePaymentHash']?.toString() ?? '';
+        if (hash.isNotEmpty && hash != 'null') hashes.add(hash);
+      }
+    }
+    return hashes;
   }
 
   static Future<void> _savePendingOutgoingFee(
@@ -1192,10 +1230,10 @@ class BrixRelayService {
         changed = true;
 
         try {
-          // Preserve the confirmed total-debit rule when retrying offline sends.
+          // v991: o destinatário recebe o valor da fila; taxas saem por fora.
           final prepared = await breezProvider.prepareBrixManualPayment(
             destination: recipient,
-            totalSats: amountSats,
+            amountSats: amountSats,
             comment: paymentComment,
           );
           final invoiceResult = prepared['success'] == true

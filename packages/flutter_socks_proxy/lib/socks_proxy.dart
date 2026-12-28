@@ -35,6 +35,18 @@ class SocksProxy {
       {String? proxy,
       Function(HttpClient)? onCreate,
       String Function(Uri)? findProxy}) {
+    // Bro v1002: reaproveita a instância instalada. Cada HttpClient guarda a
+    // instância que o criou, e o WebSocket do dart:io usa um HttpClient
+    // estático criado no primeiro relay. Trocar a instância deixava esse
+    // cliente no proxy antigo: Orbot parado = relays mortos até reiniciar o
+
+    final atual = HttpOverrides.current;
+    if (atual is _ProxyOverrides &&
+        atual.onCreate == onCreate &&
+        atual.findProxy == findProxy) {
+      atual.proxy = proxy;
+      return;
+    }
     HttpOverrides.global =
         _ProxyOverrides(proxy: proxy, onCreate: onCreate, findProxy: findProxy);
   }

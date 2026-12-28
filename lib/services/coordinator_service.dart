@@ -54,11 +54,16 @@ class CoordinatorCard {
         if (foundationLnAddress.isNotEmpty) 'foundationLnAddress': foundationLnAddress,
       };
 
+  // Um campo só com espaços não é um destino. Normalizar na entrada faz
+  // tela, ordem e cálculo tratarem a ausência da mesma forma.
+  static String _readDestination(Object? value) =>
+      value is String && value.trim().isNotEmpty ? value : '';
+
   factory CoordinatorCard.fromJson(Map<String, dynamic> j) => CoordinatorCard(
         pubkey: j['pubkey'] as String? ?? '',
         name: j['name'] as String? ?? 'Coordinator',
         fee: j['fee'] as String? ?? '',
-        lnAddress: j['lnAddress'] as String? ?? '',
+        lnAddress: _readDestination(j['lnAddress']),
         relays: (j['relays'] as List?)?.map((e) => e.toString()).toList() ?? const [],
         createdAt: j['createdAt'] as int? ?? 0,
         foundationLnAddress: j['foundationLnAddress'] as String? ?? '',
@@ -68,8 +73,8 @@ class CoordinatorCard {
 /// Serviço que lê os anúncios de coordinators (kind 30082, tag bro-coordinator)
 /// dos relays Nostr e guarda a lista + a escolha do usuário.
 ///
-/// ETAPA 1 (esta): apenas DESCOBRIR e LISTAR. O roteamento da taxa (Etapa 2)
-/// usa `selectedCard()` para saber para qual endereço enviar a taxa.
+/// A descoberta não autoriza a seleção. Só chaves homologadas podem
+/// identificar o coordenador de uma ordem ou participar do repasse.
 class CoordinatorService {
   static final CoordinatorService _instance = CoordinatorService._internal();
   factory CoordinatorService() => _instance;
@@ -88,34 +93,51 @@ class CoordinatorService {
     'wss://relay.primal.net',
   ];
 
-  /// Pubkey do coordinator escolhido. '' (vazio) = Automático (Bro original).
-  String _selectedPubkey = '';
-  bool _loaded = false;
+  // O serviço sobrevive ao logout. Não manter uma segunda cópia da escolha
+  // depois que o app limpa as preferências da sessão anterior.
+  SharedPreferences? _prefs;
+
+  /// Só chave homologada e não vazia pode ser escolhida/roteada.
+  static bool isApproved(String pubkey) =>
+      pubkey.trim().isNotEmpty &&
+      AppConfig.approvedCoordinatorPubkeys.contains(pubkey);
 
   // ── Persistência da escolha ──────────────────────────────────────────
   Future<void> loadSelection() async {
-    if (_loaded) return;
     try {
       final prefs = await SharedPreferences.getInstance();
-      _selectedPubkey = prefs.getString(_selectedKey) ?? '';
-      _loaded = true;
+      _prefs = prefs;
+      final stored = prefs.get(_selectedKey);
+      // Uma escolha que nunca foi válida não deve ser ativada sozinha
+      // por uma eventual homologação em uma versão futura.
+      if (stored != null && stored != selectedPubkey) {
+        await prefs.setString(_selectedKey, '');
+      }
     } catch (e) {
+      _prefs = null;
       broLog('⚠️ CoordinatorService.loadSelection: $e');
     }
   }
 
   Future<void> setSelection(String pubkey) async {
-    _selectedPubkey = pubkey;
+    // Chave não homologada é rejeitada sem substituir escolha válida.
+    if (pubkey.isNotEmpty && !isApproved(pubkey)) return;
     try {
       final prefs = await SharedPreferences.getInstance();
+      _prefs = prefs;
       await prefs.setString(_selectedKey, pubkey);
     } catch (e) {
       broLog('⚠️ CoordinatorService.setSelection: $e');
     }
   }
 
-  String get selectedPubkey => _selectedPubkey;
-  bool get isAutomatic => _selectedPubkey.isEmpty;
+  /// Leitura do cache em memória. Uma chave vazia significa Automático.
+  String get selectedPubkey {
+    final stored = _prefs?.get(_selectedKey);
+    return stored is String && isApproved(stored) ? stored : '';
+  }
+
+  bool get isAutomatic => selectedPubkey.isEmpty;
 
   /// Resolve o coordinator que vai processar a próxima ordem.
   /// Retorna {pubkey, name} — pubkey '' e name 'Bro original' quando Automático.
@@ -125,30 +147,23 @@ class CoordinatorService {
     if (isAutomatic) return {'pubkey': '', 'name': 'Bro original'};
     var cards = await loadCachedCards();
     var card = selectedCard(cards);
-    if (card == null) {
+    if (card == null && !isAutomatic) {
       cards = await fetchCoordinatorCards();
       card = selectedCard(cards);
     }
-    if (card != null) return {'pubkey': card.pubkey, 'name': card.name};
+    if (card != null && card.lnAddress.trim().isNotEmpty) {
+      return {'pubkey': card.pubkey, 'name': card.name};
+    }
     return {'pubkey': '', 'name': 'Bro original'};
   }
 
   /// Retorna o cartão do coordinator escolhido (null se Automático).
   /// Usado pela Etapa 2 (roteamento da taxa).
-    CoordinatorCard? selectedCard(List<CoordinatorCard> cards) {
-    if (isAutomatic) return null;
+  CoordinatorCard? selectedCard(List<CoordinatorCard> cards) {
+    final selected = selectedPubkey;
+    if (selected.isEmpty) return null;
     for (final c in cards) {
-      if (c.pubkey == _selectedPubkey) {
-        // v781 (H3): assinatura valida NAO e identidade. So coordinator
-        // homologado (AppConfig.approvedCoordinatorPubkeys) pode rotear taxa
-        // ou entrar em nova ordem. Fora da lista = tratar como nao escolhido
-        // (caller cai no endereco fixo da plataforma / Bro original).
-        if (!AppConfig.approvedCoordinatorPubkeys.contains(c.pubkey)) {
-          broLog('v781-H3: coordinator ${c.pubkey.substring(0, 8)} NAO homologado - ignorando escolha (fallback p/ endereco da plataforma)');
-          return null;
-        }
-        return c;
-      }
+      if (c.pubkey == selected) return c;
     }
     return null;
   }
@@ -367,7 +382,7 @@ class CoordinatorService {
             fee = t[1].toString();
             break;
           case 'ln':
-            ln = t[1].toString();
+            ln = CoordinatorCard._readDestination(t[1]);
             break;
           case 'foundation':
             // v857: endereço da fundação anunciado pelo coordinator.

@@ -7,6 +7,9 @@ class TransactionCard extends StatelessWidget {
   final String status;
   final String statusLabel;
   final String? orderId; // ID da ordem para controle administrativo
+  /// v1002: data de criação (dd/mm/aa) ao lado do ID — sem ela uma ordem de
+
+  final DateTime? criadaEm;
   final VoidCallback? onTap;
 
   const TransactionCard({
@@ -16,8 +19,15 @@ class TransactionCard extends StatelessWidget {
     required this.status,
     required this.statusLabel,
     this.orderId,
+    this.criadaEm,
     this.onTap,
   }) : super(key: key);
+
+  static String _dataCurta(DateTime d) {
+    final l = d.toLocal();
+    String dois(int n) => n.toString().padLeft(2, '0');
+    return '${dois(l.day)}/${dois(l.month)}/${dois(l.year % 100)}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -90,13 +100,27 @@ class TransactionCard extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        amount,
-                        style: const TextStyle(
-                          color: Colors.orange, // Bro orange
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                        ),
+                      Row(
+                        children: [
+                          Text(
+                            amount,
+                            style: const TextStyle(
+                              color: Colors.orange, // Bro orange
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          if (criadaEm != null) ...[
+                            const Spacer(),
+                            Text(
+                              _dataCurta(criadaEm!),
+                              style: const TextStyle(
+                                color: Colors.white38,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ],
                   ),

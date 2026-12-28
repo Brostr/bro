@@ -1,8 +1,12 @@
-﻿import 'package:bro_app/services/log_utils.dart';
+﻿import 'dart:async';
+
+import 'package:bro_app/services/log_utils.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/collateral_tier.dart';
 import '../services/bitcoin_price_service.dart';
 import '../services/local_collateral_service.dart';
+import '../services/notification_service.dart';
 import '../services/nostr_service.dart';
 import '../services/nostr_order_service.dart';
 import '../services/error_utils.dart';
@@ -16,11 +20,13 @@ class CollateralProvider with ChangeNotifier {
   Map<String, dynamic>? _collateral;
   List<CollateralTier>? _availableTiers;
   double? _btcPriceBrl;
+  double? _precoConfirmadoBrl; // v995: cotação real, nunca o fallback
   bool _isLoading = false;
   String? _error;
   LocalCollateral? _localCollateral; // Sistema local de garantia
   int _walletBalanceSats = 0; // Saldo atual da carteira
   int _committedSats = 0; // Sats comprometidos com ordens pendentes (modo cliente)
+  bool _avisosLiberados = false; // v999: avisos de tier só após o sync assentar
 
   Map<String, dynamic>? get collateral => _collateral;
   List<CollateralTier>? get availableTiers => _availableTiers;
@@ -38,11 +44,94 @@ class CollateralProvider with ChangeNotifier {
       ? _localCollateralService.getAvailableBalance(_localCollateral!, effectiveBalanceSats)
       : effectiveBalanceSats;
 
+  /// v995: garantia na cotação de hoje. Se o saldo não cobre mais o tier
+  /// escolhido, vale o maior tier que ele cobre; volta sozinho ao completar.
+  /// Sem cotação confirmada, vale o tier salvo.
+  LocalCollateral? get garantiaEfetiva {
+    final garantia = _localCollateral;
+    final preco = _precoConfirmadoBrl;
+    if (garantia == null || preco == null) return garantia;
+    final tier = CollateralTier.tierCoberto(
+        CollateralTier.getAvailableTiers(preco), garantia.tierId, effectiveBalanceSats);
+    if (tier == null) return garantia;
+    return garantia.copyWith(
+      tierId: tier.id,
+      tierName: tier.name,
+      requiredSats: tier.requiredCollateralSats,
+      lockedSats: tier.requiredCollateralSats,
+      maxOrderBrl: tier.maxOrderValueBrl,
+    );
+  }
+
+  /// v995: 'ajustado' quando o tier efetivo cai, 'restabelecido' quando volta
+  /// ao escolhido, null quando nada mudou. [anterior] = "escolhido>efetivo".
+  static String? avisoDeTier(String? anterior, String escolhido, String efetivo) {
+    final estadoAnterior = anterior ?? '$escolhido>$escolhido';
+    if (estadoAnterior == '$escolhido>$efetivo') return null;
+    if (efetivo != escolhido) return 'ajustado';
+    return estadoAnterior.startsWith('$escolhido>') ? 'restabelecido' : null;
+  }
+
+  Future<void> _avisarAjusteDeTier() async {
+    // v999: só avisa com saldo e ordens já assentados (ver avaliarTierAssentado).
+    // Logo depois de abrir o app, o saldo do SDK e o status das ordens ainda
+    // estão em disco/cache e geravam "Tier ajustado" falso.
+    if (!_avisosLiberados) return;
+    final escolhida = _localCollateral;
+    final efetiva = garantiaEfetiva;
+    if (escolhida == null || efetiva == null || _precoConfirmadoBrl == null) return;
+    try {
+      final pubkey = NostrService().publicKey ?? '';
+      final chave = 'tier_ajuste_${pubkey.length > 16 ? pubkey.substring(0, 16) : pubkey}';
+      final prefs = await SharedPreferences.getInstance();
+      final aviso = avisoDeTier(prefs.getString(chave), escolhida.tierId, efetiva.tierId);
+      await prefs.setString(chave, '${escolhida.tierId}>${efetiva.tierId}');
+      if (aviso == 'ajustado') {
+        await NotificationService().notifyTierAjustado(
+          tierEscolhido: escolhida.tierName,
+          tierAtual: efetiva.tierName,
+          peloPreco: effectiveBalanceSats >= (escolhida.lockedSats * 0.90).round(),
+        );
+      } else if (aviso == 'restabelecido') {
+        await NotificationService().notifyTierRestabelecido(tierName: escolhida.tierName);
+      }
+    } catch (e) {
+      broLog('⚠️ aviso de ajuste do tier falhou: $e');
+    }
+  }
+
+  /// v999: reavalia o tier com saldo e sats comprometidos lidos DEPOIS do sync
+  /// de ordens e libera os avisos de ajuste. Antes o aviso saía no `initialize`,
+  /// com o status das ordens ainda vindo do disco.
+  Future<void> avaliarTierAssentado({
+    required int walletBalance,
+    required int committedSats,
+  }) async {
+    _walletBalanceSats = walletBalance;
+    _committedSats = committedSats;
+    _avisosLiberados = true;
+    _applyLocalCollateral();
+    notifyListeners();
+    await _avisarAjusteDeTier();
+  }
+
+  @visibleForTesting
+  void debugDefinirEstado({LocalCollateral? garantia, int saldoSats = 0, double? precoBrl}) {
+    _localCollateral = garantia;
+    _walletBalanceSats = saldoSats;
+    _committedSats = 0;
+    _precoConfirmadoBrl = precoBrl;
+    _btcPriceBrl = precoBrl;
+    _availableTiers = precoBrl == null ? null : CollateralTier.getAvailableTiers(precoBrl);
+    _applyLocalCollateral();
+  }
+
   /// Inicializar: carrega preço do Bitcoin e garantia do provedor
   /// IMPORTANTE: committedSats deve conter os sats comprometidos com ordens pendentes do modo cliente
   Future<void> initialize(String providerId, {int? walletBalance, int? committedSats}) async {
     _isLoading = true;
     _error = null;
+    _avisosLiberados = false;
     notifyListeners();
 
     try {
@@ -77,10 +166,12 @@ class CollateralProvider with ChangeNotifier {
       //    o tier desligado esperando a rede.
       final cachedPrice = BitcoinPriceService.lastKnownBrlPrice ?? 500000.0; // fallback R$500k
       _btcPriceBrl = cachedPrice;
+      _precoConfirmadoBrl = BitcoinPriceService.lastKnownBrlPrice;
       _availableTiers = CollateralTier.getAvailableTiers(cachedPrice);
       _applyLocalCollateral();
       _isLoading = false;
       notifyListeners(); // tier ativo AGORA, sem esperar a rede
+      unawaited(_avisarAjusteDeTier());
 
       // 3. Buscar o preço REAL em background e recalcular (não bloqueia o tier)
       _refreshPriceInBackground();
@@ -123,10 +214,12 @@ class CollateralProvider with ChangeNotifier {
       final price = await _priceService.getBitcoinPrice();
       if (price != null && price > 0) {
         _btcPriceBrl = price;
+        _precoConfirmadoBrl = price;
         _availableTiers = CollateralTier.getAvailableTiers(price);
         broLog('💰 Preço BTC atualizado em background: R\$ $price');
         _applyLocalCollateral();
         notifyListeners();
+        await _avisarAjusteDeTier();
       }
     } catch (e) {
       broLog('⚠️ refresh de preço em background falhou (mantendo cache): $e');
@@ -281,10 +374,10 @@ class CollateralProvider with ChangeNotifier {
     // Se tem garantia local, usar sistema local
     if (_localCollateral != null) {
       // IMPORTANTE: Usar effectiveBalanceSats (carteira - sats comprometidos com ordens cliente)
-      final canAccept = _localCollateralService.canAcceptOrderWithReason(_localCollateral!, orderValueBrl, effectiveBalanceSats, activeOrdersCount: activeOrdersCount).$1;
+      final canAccept = _localCollateralService.canAcceptOrderWithReason(garantiaEfetiva!, orderValueBrl, effectiveBalanceSats, activeOrdersCount: activeOrdersCount).$1;
       broLog('📊 canAcceptOrder (local): R\$ $orderValueBrl -> ${canAccept ? "✅" : "❌"}');
       broLog('   Saldo efetivo: $effectiveBalanceSats sats (total: $_walletBalanceSats, comprometido: $_committedSats)');
-      broLog('   Tier ${_localCollateral!.tierName} requer: ${_localCollateral!.lockedSats} sats');
+      broLog('   Tier ${garantiaEfetiva!.tierName} requer: ${garantiaEfetiva!.lockedSats} sats');
       return canAccept;
     }
     
@@ -297,7 +390,7 @@ class CollateralProvider with ChangeNotifier {
   (bool, String?) canAcceptOrderWithReason(double orderValueBrl, {int? activeOrdersCount}) {
     if (_localCollateral != null) {
       return _localCollateralService.canAcceptOrderWithReason(
-        _localCollateral!,
+        garantiaEfetiva!,
         orderValueBrl,
         effectiveBalanceSats,
         activeOrdersCount: activeOrdersCount,
@@ -380,7 +473,7 @@ class CollateralProvider with ChangeNotifier {
   CollateralTier? getCurrentTier() {
     if (_collateral == null || _availableTiers == null) return null;
     
-    final currentTierId = _collateral!['current_tier_id'];
+    final currentTierId = garantiaEfetiva?.tierId ?? _collateral!['current_tier_id'];
     return _availableTiers!.firstWhere(
       (tier) => tier.id == currentTierId,
       orElse: () => _availableTiers!.first,

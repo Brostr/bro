@@ -11,7 +11,6 @@ import '../services/lnaddress_service.dart';
 import '../services/withdrawal_service.dart';
 import '../services/nostr_order_service.dart';
 import '../services/nip44_service.dart';
-import '../services/platform_fee_service.dart';
 import '../services/provider_payment_guard.dart';
 import '../models/withdrawal.dart';
 import '../providers/breez_provider_export.dart';
@@ -28,6 +27,15 @@ import 'package:bro_app/services/log_utils.dart';
 import 'package:flutter/services.dart';
 import '../widgets/dispute_chat.dart';
 import '../utils/image_compress.dart';
+import '../utils/proof_payload.dart';
+
+/// Prefixo seguro para log: nunca lança RangeError se a string for curta.
+/// (invoice malformada/curta de um provedor quebrava a confirmação do
+/// comprador com `RangeError (end): Invalid value: Not in inclusive range`.)
+String _prefixoLog(String? s, [int n = 30]) {
+  if (s == null) return 'null';
+  return s.length <= n ? s : s.substring(0, n);
+}
 
 /// Tela exibida após pagamento confirmado
 /// Mostra status da ordem e aguarda provedor aceitar
@@ -80,6 +88,7 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
   // v615: indica que estamos buscando o comprovante direto do relay (fetch
   // de até 15s). Usado para mostrar o spinner "Carregando comprovante".
   bool _fetchingProofDirectly = false;
+
   
   // Dados da disputa para exibição no relatório
   String? _disputeReason;
@@ -351,6 +360,11 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       final proof = result['proofImage'] as String?;
       final encrypted = result['encrypted'] as bool? ?? false;
 
+      // v890d: código informado pelo provedor que não é E2E do BCB. Fica em
+      // campo próprio no 30081 e precisa chegar à tela — antes era publicado
+      // mas nenhuma tela lia (o comprador ficava sem saber o que o Bro digitou).
+      final confirmationCode = result['confirmationCode'] as String?;
+
       // v863 FIX: aceitar o comprovante mesmo quando `encrypted=true` no
       // resultado agregado. O `encrypted` reflete o ÚLTIMO relay consultado,
       // não o melhor. Se `proofImage` veio preenchido, é porque ALGUM relay
@@ -360,6 +374,19 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       final hasUsableProof = proof != null &&
           proof.isNotEmpty &&
           !proof.startsWith('[encrypted:');
+
+      if (confirmationCode != null && confirmationCode.isNotEmpty && mounted) {
+        orderProvider.updateOrderMetadataLocal(widget.orderId, {
+          'confirmationCode': confirmationCode,
+        });
+        if (_orderDetails != null) {
+          final meta = Map<String, dynamic>.from(
+            (_orderDetails!['metadata'] as Map<String, dynamic>?) ?? {},
+          );
+          meta['confirmationCode'] = confirmationCode;
+          _orderDetails!['metadata'] = meta;
+        }
+      }
 
       if (hasUsableProof && mounted) {
         broLog('✅ [PROOF] Comprovante obtido diretamente do relay (${proof.length} chars, encrypted=$encrypted)');
@@ -427,11 +454,24 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
           final orderProvider = context.read<OrderProvider>();
           final order = orderProvider.getOrderById(widget.orderId);
           if (order != null && order.status == 'disputed') {
-            final newStatus = resolution['resolution'] == 'resolved_user' ? 'cancelled' : 'completed';
+            // v935 [REVERTIDO da v893]: o status local volta a seguir o
+            // desfecho da resolucao, igual ao que o sync faz
+            // (order_provider.dart:6443-6446) e ao que o admin publica.
+            //
+            // A v893 fixava 'disputed' nos dois desfechos. Efeito colateral:
+            // o sync seguinte convertia resolved_provider -> 'completed' e
+            // resolved_user -> 'cancelled', entao a ordem oscilava entre
+            // 'disputed' e o status real (mesma classe do loop v810-v812).
+            // O rotulo "Resolvida por mediacao" vem de resolutionOutcome.
+            final resolutionOutcome = resolution['resolution'] as String?;
+            final newStatus = resolutionOutcome == 'resolved_provider'
+                ? 'completed'
+                : 'cancelled';
             final updatedMetadata = {
               ...?order.metadata,
               'wasDisputed': true,
               'disputeResolvedAt': DateTime.now().toIso8601String(),
+              if (resolutionOutcome != null) 'resolutionOutcome': resolutionOutcome,
             };
             orderProvider.updateOrderWithMetadata(
               orderId: widget.orderId,
@@ -604,8 +644,10 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       final orderProvider = Provider.of<OrderProvider>(context, listen: false);
       
       // v490: Forçar sincronização com Nostr a cada polling (bypass throttle de 30s)
+      // v1003: sem agendar re-run se já houver sync rodando — o sync em
+      // andamento já traz o estado novo e o próximo polling vem em 15 s.
       try {
-        await orderProvider.syncOrdersFromNostr(force: true);
+        await orderProvider.syncOrdersFromNostr(force: true, queueIfBusy: false);
       } catch (e) {
         broLog('⚠️ Erro ao sincronizar Nostr no polling: $e');
       }
@@ -2039,9 +2081,11 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
           return {
             'icon': Icons.gavel,
             'title': l.t('order_resolved_mediation'),
-            'subtitle': _disputeResolution!['resolution'] == 'resolved_user'
-                ? l.t('order_mediator_decided_user_refund')
-                : l.t('order_mediator_decided_cancelled'),
+            'subtitle': _disputeResolution!['semCulpado'] == true
+                ? l.t('dispute_resolved_no_fault')
+                : _disputeResolution!['resolution'] == 'resolved_user'
+                    ? l.t('order_mediator_decided_user_refund')
+                    : l.t('order_mediator_decided_cancelled'),
             'color': Colors.orange,
           };
         }
@@ -2058,9 +2102,11 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
           return {
             'icon': Icons.gavel,
             'title': l.t('order_resolved_mediation'),
-            'subtitle': isUserFavor
-                ? l.t('order_mediator_decided_user')
-                : l.t('order_mediator_decided_provider'),
+            'subtitle': _disputeResolution!['semCulpado'] == true
+                ? l.t('dispute_resolved_no_fault')
+                : isUserFavor
+                    ? l.t('order_mediator_decided_user')
+                    : l.t('order_mediator_decided_provider'),
             'color': isUserFavor ? Colors.green : Colors.orange,
           };
         }
@@ -2568,81 +2614,86 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       broLog('   paymentProof preview: ${pp.substring(0, pp.length > 50 ? 50 : pp.length)}');
     }
 
-    // Compatibilidade com TODOS os formatos de comprovante
-    // Antigo: receipt_url, confirmation_code, receipt_submitted_at
-    // Novo (via Nostr): proofImage, proofReceivedAt
-    // Bro: paymentProof (usado pelo provider_order_detail_screen)
-    String? receiptUrl = metadata?['receipt_url'] as String? 
-        ?? metadata?['proofImage'] as String?
-        ?? metadata?['paymentProof'] as String?;
-    
-    // Filtrar marcador de criptografia — não é uma imagem válida
-    if (receiptUrl != null && receiptUrl.startsWith('[encrypted:')) {
-      receiptUrl = null;
+    // v948: DECISAO UNICA do comprovante, depois de TODAS as fontes.
+    //
+
+    //   v946 -> texto vindo do metadata
+    //   v947 -> texto vindo do NIP-44
+    //   v948 -> texto vindo do CACHE (o que faltava)
+    //
+    // Em vez de checar em cada caminho, coletamos as 3 fontes e decidimos
+    // uma vez. `ProofPayload.decide` e funcao pura e testavel.
+    // (orderProvider ja foi declarado acima neste metodo)
+
+    // Fonte 1: metadata (formatos antigo e novo)
+    //
+    // v955: `paymentProof` NAO entra aqui. Ele e o recibo do PAGAMENTO do
+    // comprador (preimage/hash de 64 hex), nao o comprovante do provedor.
+    // Misturar os dois fazia o recibo aparecer como "codigo enviado pelo
+    // provedor" e impedia a busca no relay.
+    String? fromMetadata = metadata?['receipt_url'] as String?
+        ?? metadata?['proofImage'] as String?;
+    if (fromMetadata != null && fromMetadata.startsWith('[encrypted:')) {
+      fromMetadata = null;
     }
-    // vSEC-proof: proofImage pode chegar truncado/corrompido (ex.: fragmento
-    // de poucos caracteres que NÃO é imagem). Nesse caso, NÃO mostrar "versão
-    // antiga" — tentar descriptografar o NIP-44 que contém a imagem real.
-    // Bug real 90800cdf: proofImage tinha 10 chars e a tela ficava preta.
-    if (receiptUrl != null && !_isPlausibleImage(receiptUrl)) {
-      broLog('⚠️ proofImage não parece imagem válida (len=${receiptUrl.length}) — tentando NIP-44');
-      receiptUrl = null;
-    }
-    
-    // Tentar re-descriptografar on-demand se temos dados NIP-44
-    if (receiptUrl == null && metadata?['proofImage_nip44'] != null) {
+
+    // Fonte 2: NIP-44 (decifra on-demand)
+    //
+    // v955: so decifra se nenhuma outra fonte ja tem imagem. A foto cifrada
+    // tem ~87 KB; decifrar a cada redesenho da tela e caro.
+    String? fromNip44;
+    final jaTemImagem = ProofPayload.isImagePayload(fromMetadata) ||
+        ProofPayload.isImagePayload(
+            orderProvider.getProofImageFromCache(widget.orderId));
+    if (!jaTemImagem && metadata?['proofImage_nip44'] != null) {
       try {
-        final orderProvider = Provider.of<OrderProvider>(context, listen: false);
         final privateKey = orderProvider.nostrPrivateKey;
-        // v403: Fallback para providerId se proofImage_senderPubkey não estiver disponível
         final senderPubkey = metadata?['proofImage_senderPubkey'] as String?
             ?? metadata?['providerId'] as String?
             ?? _orderDetails?['providerId'] as String?;
         if (privateKey != null && senderPubkey != null) {
-          final nip44 = Nip44Service();
-          receiptUrl = nip44.decryptBetween(
+          fromNip44 = Nip44Service().decryptBetween(
             metadata!['proofImage_nip44'] as String,
             privateKey,
             senderPubkey,
           );
-          broLog('🔓 proofImage re-descriptografado on-demand na UI');
-        } else {
-          broLog('⚠️ proofImage NIP-44: privateKey=${privateKey != null}, senderPubkey=${senderPubkey != null}');
+          broLog('[v948] proofImage decifrado do NIP-44 (len=${fromNip44.length})');
         }
       } catch (e) {
-        broLog('⚠️ Falha ao re-descriptografar proofImage na UI: $e');
-      }
-    }
-    
-    // v406: Se on-demand decryption funcionou, salvar no cache write-once
-    if (receiptUrl != null && receiptUrl.isNotEmpty && !receiptUrl.startsWith('[encrypted:')) {
-      final cached = orderProvider.getProofImageFromCache(widget.orderId);
-      if (cached == null) {
-        orderProvider.cacheProofImage(widget.orderId, receiptUrl);
-      }
-    }
-    
-    // v406: FALLBACK FINAL — Tentar cache persistente write-once
-    // Este cache sobrevive QUALQUER bug de sync/merge
-    if (receiptUrl == null || receiptUrl.isEmpty || receiptUrl.startsWith('[encrypted:')) {
-      final cachedProof = orderProvider.getProofImageFromCache(widget.orderId);
-      if (cachedProof != null && cachedProof.isNotEmpty) {
-        receiptUrl = cachedProof;
-        broLog('🔓 proofImage recuperado do cache write-once (len=${cachedProof.length}, '
-            'preview=${cachedProof.substring(0, cachedProof.length > 24 ? 24 : cachedProof.length)})');
-      } else {
-        broLog('🔍 v875: cache vazio/inválido para ${widget.orderId.substring(0, 8)} — buscando relay');
+        broLog('⚠️ v948: falha ao decifrar proofImage: $e');
       }
     }
 
-    // v696: ainda sem prova? Buscar DIRETO nos relays (o sync local pode ter
-    // perdido o evento na hora — a prova EXISTE mas o usuário via o aviso de
-    // "versão antiga" injustamente; caso real 04/11, ordem 2ee6ddd0).
-    if (receiptUrl == null || receiptUrl.isEmpty || receiptUrl.startsWith('[encrypted:')) {
+    // Fonte 3: cache write-once (sobrevive a bug de sync/merge)
+    final fromCache = orderProvider.getProofImageFromCache(widget.orderId);
+
+    // Decisao unica: imagem vence texto; nada -> buscar no relay.
+    final proof = ProofPayload.decide(
+      fromMetadata: fromMetadata,
+      fromNip44: fromNip44,
+      fromCache: fromCache,
+      fromPaymentProof: metadata?['paymentProof'] as String?,
+    );
+
+    final String? receiptUrl = proof.imagePayload;
+    final String? proofText = proof.text;
+
+    if (proof.isImage) {
+      broLog('[v948] comprovante: IMAGEM (len=${receiptUrl!.length})');
+      if (orderProvider.getProofImageFromCache(widget.orderId) == null) {
+        orderProvider.cacheProofImage(widget.orderId, receiptUrl);
+      }
+    } else if (proof.isText) {
+      broLog('[v948] comprovante: TEXTO (len=${proofText!.length})');
+    } else {
+      broLog('[v948] comprovante: NADA nas 3 fontes — buscando no relay');
       _fetchProofFromRelayOnce();
     }
-    
-    final confirmationCode = metadata?['confirmation_code'] as String?;
+    // v890d: o código informado pelo provedor vem em `confirmationCode`
+    // (campo próprio no 30081). Antes só líamos `confirmation_code`, que é
+    // chave local antiga — o código era publicado no Nostr mas nunca exibido.
+    final confirmationCode = metadata?['confirmationCode'] as String?
+        ?? metadata?['confirmation_code'] as String?;
     final submittedAt = metadata?['receipt_submitted_at'] as String? ?? metadata?['proofReceivedAt'] as String?;
 
     return Card(
@@ -2705,6 +2756,47 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                         fontFamily: 'monospace',
                         fontWeight: FontWeight.bold,
                         color: Colors.orange,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+
+            // v946: comprovante em TEXTO (builds antigas mandavam o E2E do PIX
+            // no lugar da foto). Mostrar o codigo em vez de "erro ao carregar".
+            if (proofText != null && proofText.isNotEmpty) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.cyan.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.cyan.withOpacity(0.3)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.text_fields, color: Colors.cyan, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            l.t('order_proof_text_instead'),
+                            style: const TextStyle(fontSize: 13, color: Colors.white70),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    SelectableText(
+                      proofText,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.bold,
+                        color: Colors.cyan,
                       ),
                     ),
                   ],
@@ -3476,6 +3568,20 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                     ),
                   ),
                 ),
+                // v1002: o botão cinza não dizia o que faltava (09/12: "o
+                // botão enviar disputa tá desativado, não funciona").
+                if (selectedReason == null ||
+                    reasonController.text.trim().isEmpty) ...[
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: Text(
+                      l.t('order_dispute_fill_required'),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 12),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -4639,8 +4745,8 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
 
   /// v634: Finaliza a ordem como 'completed' SEM pagar o provedor novamente.
   /// Usado pela guarda anti gasto-duplo quando o provedor JÁ foi pago (ou o
-  /// pagamento anterior liquidou). A taxa da plataforma tem guarda própria
-  /// (idempotente), então é seguro reenviá-la para garantir a finalização.
+  /// pagamento anterior liquidou). Não é um pedido para cobrar de novo;
+  /// a reconciliação do histórico verifica referências sem emitir fatura.
   Future<void> _forceCompletedNoPayment() async {
     if (!mounted) return;
     final l = AppLocalizations.of(context)!;
@@ -4656,16 +4762,6 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       );
     } catch (e) {
       broLog('⚠️ _forceCompletedNoPayment: falha ao publicar completed: $e');
-    }
-    try {
-      if (AppConfig.platformLightningAddress.isNotEmpty) {
-        await PlatformFeeService.sendPlatformFee(
-          orderId: widget.orderId,
-          totalSats: widget.amountSats,
-        );
-      }
-    } catch (e) {
-      broLog('⚠️ _forceCompletedNoPayment: falha na taxa da plataforma: $e');
     }
     if (mounted) {
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -4683,53 +4779,19 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
     }
   }
 
-  /// v820e: evidência de envio LIQUIDADO desta ordem na carteira — o único
-  /// árbitro aceito antes de marcar completed sem pagar de novo. Checa o
-  /// hash registrado de tentativa anterior e o histórico de envios (pela
-  /// descrição da ordem). Sem evidência, os caminhos de force-complete são
-  /// falso-positivo (caso 98bc3e84, 17/11: ordem completed e provedor sem
-  /// receber um sat).
-  /// Retorna true = evidência settled EXISTE; false = VERIFICADO que não há;
-  /// null = INCERTEZA (carteira não pronta/fetch falhou) → fail-closed,
-  /// NUNCA limpar flag nem pagar de novo na incerteza (anti double-pay).
-  Future<bool?> _hasSettledProviderPayment() async {
-    try {
-      final breez = context.read<BreezProvider>();
-      if (!breez.isInitialized) return null;
-      final priorHash = ProviderPaymentGuard.attemptHashFor(widget.orderId);
-      if (priorHash != null && priorHash.isNotEmpty) {
-        try {
-          final st = await breez.checkPaymentStatus(priorHash);
-          if (st['paid'] == true) return true;
-        } catch (_) {
-          // erro no hash-check → cai pro histórico antes de concluir
-        }
-      }
-      final shortId = widget.orderId.length > 8
-          ? widget.orderId.substring(0, 8)
-          : widget.orderId;
-      final List<Map<String, dynamic>> history;
-      try {
-        history = await breez.listPayments()
-            .timeout(const Duration(seconds: 15));
-      } catch (_) {
-        return null; // timeout/erro = incerteza, não ausência
-      }
-      return history.any((p) {
-        if (p['type'] != 'sent') return false;
-        final st = p['status']?.toString().toLowerCase() ?? '';
-        if (!st.contains('complete')) return false;
-        if (priorHash != null &&
-            priorHash.isNotEmpty &&
-            p['paymentHash'] == priorHash) {
-          return true;
-        }
-        final desc = p['description']?.toString() ?? '';
-        return desc.contains(shortId);
-      });
-    } catch (_) {
-      return null;
-    }
+  void _aguardarVerificacao() {
+    if (!mounted) return;
+    setState(() {
+      _isConfirming = false;
+      _isPayingDisputeResolution = false;
+      if (_currentStatus == 'completing') _currentStatus = 'awaiting_confirmation';
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(AppLocalizations.of(context).t('order_payment_verifying')),
+        duration: const Duration(seconds: 8),
+      ));
   }
 
   /// v823a: recupera o preimage de um pagamento LIQUIDADO no histórico da
@@ -4758,48 +4820,22 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
     if (_isConfirming) return;
     final l = AppLocalizations.of(context)!; // Prevenir duplo clique
 
-    // 🛡️ v634 ANTI GASTO-DUPLO: NUNCA pagar o provedor duas vezes pela mesma ordem.
-    // Esta guarda é PERSISTENTE (sobrevive a restart e ao revert de status via
-    // bro_republish_request que reabre o botão Confirmar). Sem ela, uma ordem que
-    // voltava para awaiting_confirmation permitia um 2º pagamento real ao provedor.
+    // Uma marca antiga nunca é apagada por uma consulta vazia.
     if (ProviderPaymentGuard.isPaid(widget.orderId)) {
-      // v820e: a flag persistida só vale com EVIDÊNCIA de envio liquidado.
-      // Três saídas: evidência ok → completa sem pagar; INCERTEZA → completa
-      // sem pagar MANTENDO a flag (fail-closed, nunca arriscar 2º pagamento);
-      // verificado que NÃO há envio → limpa a flag obsoleta e segue pro
-      // pagamento real (caso 98bc3e84: completed sem o provedor receber).
-      final evidence = await _hasSettledProviderPayment();
-      if (evidence != false) {
-        broLog(evidence == true
-            ? '🛡️ Ordem ${widget.orderId.substring(0, 8)} já teve o provedor PAGO (evidência settled ok) — bloqueando 2º pagamento'
-            : '🛡️ v820e: evidência não verificável agora — mantendo flag e completando sem pagar (fail-closed)');
+      final carteira = context.read<BreezProvider>();
+      final estado = await ProviderPaymentGuard.exclusive(
+        widget.orderId,
+        busy: Reconciliacao.esperar,
+        run: () => ProviderPaymentGuard.reconciliar(
+            widget.orderId, carteira.consultaDeEnvios()),
+      );
+      if (estado == Reconciliacao.jaPago) {
         await _forceCompletedNoPayment();
-        return;
+      } else {
+        _aguardarVerificacao();
       }
-      broLog('⚠️ v820e: flag isPaid SEM evidência de envio liquidado (verificado) — limpando flag obsoleta e seguindo pro pagamento real');
-      await ProviderPaymentGuard.clearPaid(widget.orderId);
-      // NÃO retorna — segue o fluxo normal de pagamento abaixo
+      return;
     }
-    // Re-checar hash de uma tentativa anterior: pode ter LIQUIDADO após timeout,
-    // mesmo que o app tenha marcado como "falha". Se liquidou, não pagar de novo.
-    final priorHash = ProviderPaymentGuard.attemptHashFor(widget.orderId);
-    if (priorHash != null && priorHash.isNotEmpty) {
-      try {
-        final breez = context.read<BreezProvider>();
-        if (breez.isInitialized) {
-          final status = await breez.checkPaymentStatus(priorHash);
-          if (status['paid'] == true) {
-            broLog('🛡️ Pagamento anterior (hash ${priorHash.substring(0, 8)}) já LIQUIDADO — não pagar de novo');
-            await ProviderPaymentGuard.markPaid(widget.orderId, paymentHash: priorHash);
-            await _forceCompletedNoPayment();
-            return;
-          }
-        }
-      } catch (e) {
-        broLog('⚠️ Erro ao re-checar hash de tentativa anterior: $e');
-      }
-    }
-    if (!mounted) return;
 
     // Confirmar com o usuário
     final confirm = await showDialog<bool>(
@@ -4825,7 +4861,11 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       ),
     );
 
-    if (confirm != true || !mounted) return;
+    if (confirm != true || !mounted || _isConfirming) return;
+    if (!ProviderPaymentGuard.tryAcquire(widget.orderId)) {
+      _aguardarVerificacao();
+      return;
+    }
 
     // FEEDBACK IMEDIATO: Mostrar loading e atualizar status visual
     setState(() {
@@ -4953,7 +4993,7 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
           if (completeData != null) {
             providerInvoice = completeData['providerInvoice'] as String?;
             if (providerInvoice != null && providerInvoice.isNotEmpty) {
-              broLog('✅ Invoice encontrado no evento COMPLETE: ${providerInvoice.substring(0, 30)}...');
+              broLog('✅ Invoice encontrado no evento COMPLETE: ${_prefixoLog(providerInvoice)}...');
             }
           }
         } catch (e) {
@@ -5105,7 +5145,8 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                 ? (order.btcAmount * 100000000).round()
                 : widget.amountSats;
             final expectedWithFee = baseSats + (baseSats * AppConfig.providerFeePercent).round();
-            final maxAllowed = (expectedWithFee * 1.03).ceil();
+            final maxAllowed =
+        (expectedWithFee * AppConfig.invoiceToleranceFactor).ceil();
             final minAllowed = (expectedWithFee * 0.97).floor(); // referência p/ log
             // v621: bloquear SÓ invoice inflado (ataque) ou 0. Um invoice ABAIXO do
             // esperado é assinado pelo provedor e só beneficia o comprador — bloquear
@@ -5189,296 +5230,58 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
         return;
       }
       
-      // 🛡️ v766: JÁ PAGO? Antes de qualquer pagamento, olha o histórico da
-      // carteira: se já existe um ENVIO concluído com o paymentHash desta
-      // invoice (ou a descrição desta ordem), os sats JÁ foram pro provedor
-      // (ex.: autopay) e só o STATUS não virou. Confirmar aqui pagaria EM
-      // DOBRO. Caso real 09/11 (0ebdebc7): autopay pagou 3.866 sats, a ordem
-      // ficou em "Confirme Pagamento" e o botão quase cobrou a 2ª vez.
-      try {
-        final breezHist = context.read<BreezProvider>();
-        if (breezHist.isInitialized) {
-          final shortId = widget.orderId.length > 8 ? widget.orderId.substring(0, 8) : widget.orderId;
-          final history = await breezHist.listPayments()
-              .timeout(const Duration(seconds: 15), onTimeout: () => <Map<String, dynamic>>[]);
-          final alreadyPaid = history.any((p) {
-            if (p['type'] != 'sent') return false;
-            final st = p['status']?.toString().toLowerCase() ?? '';
-            if (!st.contains('complete')) return false;
-            if (providerInvoicePaymentHash != null &&
-                providerInvoicePaymentHash!.isNotEmpty &&
-                p['paymentHash'] == providerInvoicePaymentHash) return true;
-            final desc = p['description']?.toString() ?? '';
-            return desc.contains(shortId);
-          });
-          if (alreadyPaid) {
-            broLog('🛡️ v766: ordem $shortId JÁ PAGA (achado no histórico da carteira) — finalizando SEM pagar de novo');
-            await ProviderPaymentGuard.recordAttempt(widget.orderId, providerInvoicePaymentHash);
-            await _forceCompletedNoPayment();
-            return;
-          }
-        }
-      } catch (e) {
-        broLog('⚠️ v766: checagem de já-pago falhou (seguindo com guardas normais): $e');
-      }
-
-      // 🛡️ v634: lock síncrono (antes de qualquer await de pagamento) + registro
-      // do paymentHash tentado. tryAcquire retorna false se a ordem já foi paga ou
-      // se outro fluxo já está pagando agora — nesses casos NÃO pagamos de novo.
-      if (!ProviderPaymentGuard.tryAcquire(widget.orderId)) {
-        // v820e: chegar aqui = outro fluxo está pagando AGORA (o isPaid já foi
-        // verificado com evidência acima). Sem 2º pagamento E sem
-        // force-complete: quem completa a ordem é o fluxo que liquidar.
-        broLog('🛡️ Pagamento em andamento para ${widget.orderId.substring(0, 8)} — aguardando o fluxo ativo (sem 2º pagamento, sem force-complete)');
-        if (mounted) {
-          setState(() {
-            _isConfirming = false;
-          });
-        }
+      // Conferir TODAS as tentativas já dentro da trava da ordem. Nunca
+      // trocar de invoice em resposta a timeout ou pendência.
+      if (!mounted) return;
+      final carteira = context.read<BreezProvider>();
+      final hash = providerInvoicePaymentHash;
+      if (!carteira.isInitialized || hash == null || hash.isEmpty) {
+        _aguardarVerificacao();
         return;
       }
-      await ProviderPaymentGuard.recordAttempt(widget.orderId, providerInvoicePaymentHash);
-
-      // PAGAR O PROVEDOR
-      broLog('⚡ Pagando invoice do provedor: ${providerInvoice!.substring(0, 30)}...');
-      bool paymentSuccess = false;
-      String paymentError = '';
-      String? settledPreimage; // v823a: prova verificável de entrega (vai pro relay)
-      
-      try {
-        final breezProvider = context.read<BreezProvider>();
-
-        Future<bool> verifyPendingSparkPayment() async {
-          if (!breezProvider.isInitialized || providerInvoicePaymentHash == null || providerInvoicePaymentHash!.isEmpty) {
-            return false;
-          }
-
-          for (int check = 1; check <= 6; check++) {
-            try {
-              broLog('🔎 Verificando pagamento pendente no Breez ($check/6)...');
-              final status = await breezProvider.checkPaymentStatus(providerInvoicePaymentHash!);
-              if (status['paid'] == true) {
-                broLog('✅ Pagamento confirmado via paymentHash após timeout');
-                return true;
-              }
-            } catch (e) {
-              broLog('⚠️ Erro ao verificar pagamento pendente: $e');
-            }
-
-            if (check < 6) {
-              await Future.delayed(const Duration(seconds: 5));
-            }
-          }
-
-          return false;
-        }
-        
-        broLog('🔍 DEBUG PAY INVOICE:');
-        broLog('   breezProvider.isInitialized: ${breezProvider.isInitialized}');
-        
-        if (!breezProvider.isInitialized) {
-          paymentError = l.t('order_wallet_not_initialized');
-        } else {
-          // v516: Mutable local holding the latest invoice (may be refreshed between retries)
-          String currentInvoice = providerInvoice!;
-          // Retry: tentar até 3 vezes com intervalo de 2s
-          for (int attempt = 1; attempt <= 3; attempt++) {
-            // v516: Before retry 2 and 3, refetch the latest invoice from Nostr.
-            // If the provider published a newer invoice_refresh (e.g. because the first
-            // one is stuck/expired on his SDK), use it for the next attempt.
-            if (attempt > 1) {
-              try {
-                final nostrService = NostrOrderService();
-                final latest = await nostrService.fetchOrderCompleteEvent(widget.orderId)
-                    .timeout(const Duration(seconds: 8), onTimeout: () => null);
-                final freshInvoice = latest?['providerInvoice'] as String?;
-                if (freshInvoice != null && freshInvoice.isNotEmpty && freshInvoice != currentInvoice) {
-                  broLog('🔄 Invoice atualizada recebida do Nostr — usando nova para tentativa $attempt');
-                  currentInvoice = freshInvoice;
-                  // Redecode to update paymentHash so verifyPendingSparkPayment checa o hash certo
-                  try {
-                    final decoded = await breezProvider.decodeInvoice(freshInvoice);
-                    final newHash = decoded?['invoice']?['paymentHash']?.toString();
-                    if (newHash != null && newHash.isNotEmpty) {
-                      providerInvoicePaymentHash = newHash;
-                      // v634: registrar o novo hash tentado (para re-checagem futura)
-                      await ProviderPaymentGuard.recordAttempt(widget.orderId, newHash);
-                    }
-                  } catch (_) {}
-                }
-              } catch (e) {
-                broLog('⚠️ Falha ao refetch invoice antes da tentativa $attempt: $e');
-              }
-            }
-            try {
-              Map<String, dynamic>? payResult;
-              String usedBackend = 'none';
-              
-              // v645c: se o comprador já pagou o escrow desta ordem (e o provedor
-              // ainda não foi pago), reconhecer esse valor como cobertura da
-              // liberação. O saldo da carteira = sats livres + sats travados em
-              // escrow; a liberação deve usar o escrow independente do saldo livre.
-              // Sem isso, um comprador honesto caía em "saldo insuficiente" mesmo
-              // tendo pago o escrow (caso 3dd5cb49). Guard anti-gasto-duplo acima
-              // já bloqueia re-pagamento se o provedor já recebeu.
-              int escrowCover = 0;
-              final escrowOrder = order ?? orderProvider.getOrderById(widget.orderId);
-              if (escrowOrder != null &&
-                  escrowOrder.userPubkey == orderProvider.currentUserPubkey &&
-                  escrowOrder.hasPaymentBeenReceived &&
-                  !ProviderPaymentGuard.isPaid(widget.orderId)) {
-                escrowCover = escrowOrder.totalInvoiceSats;
-              }
-              
-              if (breezProvider.isInitialized) {
-                broLog('⚡ Tentativa $attempt/3: Pagando via Breez Spark...');
-                // v514: NO outer timeout — payInvoice() has internal 30s prepare + 60s send timeouts.
-                // Outer timeout was killing payments mid-flight, causing "timeout" errors.
-                payResult = await breezProvider.payInvoice(currentInvoice, escrowCoverSats: escrowCover);
-                usedBackend = 'Spark';
-              }
-              
-              if (payResult != null && payResult['success'] == true) {
-                broLog('✅ Invoice do provedor pago com sucesso via $usedBackend na tentativa $attempt!');
-                paymentSuccess = true;
-                // v823a: capturar o preimage — a prova criptográfica de que o
-                // pagamento liquidou (vai pro update completed no relay).
-                settledPreimage = payResult['payment']?['preimage'] as String?;
-                break;
-              } else {
-                paymentError = payResult?['error']?.toString() ?? l.t('order_unknown_failure');
-                final errorType = payResult?['errorType']?.toString();
-                final mayStillSucceed = payResult?['mayStillSucceed'] == true || errorType == 'TIMEOUT_PENDING';
-                // Detectar invoice já pago — v820e: só tratar como sucesso
-                // com o hash LIQUIDADO. O 'already paid' do SDK também cobre
-                // tentativa PENDENTE-pra-sempre, que nunca vira dinheiro.
-                if (paymentError.toLowerCase().contains('already paid') ||
-                    paymentError.toLowerCase().contains('already settled') ||
-                    paymentError.toLowerCase().contains('invoice already') ||
-                    paymentError.toLowerCase().contains('duplicate payment') ||
-                    paymentError.toLowerCase().contains('alreadyexists') ||
-                    paymentError.toLowerCase().contains('preimage request already exists')) {
-                  var settled = false;
-                  try {
-                    if (providerInvoicePaymentHash != null &&
-                        providerInvoicePaymentHash!.isNotEmpty) {
-                      final st = await breezProvider
-                          .checkPaymentStatus(providerInvoicePaymentHash!);
-                      settled = st['paid'] == true;
-                    }
-                  } catch (_) {}
-                  if (settled) {
-                    broLog('✅ Invoice já foi pago anteriormente E liquidado (hash verificado) — tratando como sucesso');
-                    paymentSuccess = true;
-                    break;
-                  }
-                  // v820e: "já pago" sem hash liquidado = tentativa PENDENTE
-                  // em voo. NUNCA seguir o loop (a tentativa 2/3 pagaria uma
-                  // invoice NOVA → gasto duplo quando a pendente liquidar).
-                  // Esperar a pendente liquidar; se não, sair sem sucesso.
-                  broLog('⚠️ v820e: SDK reportou "já pago" sem hash liquidado — aguardando a tentativa pendente (não pagar de novo)');
-                  if (await verifyPendingSparkPayment()) {
-                    paymentSuccess = true;
-                  }
-                  break;
-                }
-                if (mayStillSucceed && await verifyPendingSparkPayment()) {
-                  paymentSuccess = true;
-                  break;
-                }
-                broLog('⚠️ Tentativa $attempt falhou: $paymentError');
-              }
-            } catch (e) {
-              paymentError = e.toString();
-              // Detectar invoice já pago em exceções — v820e: mesma regra,
-              // só com hash LIQUIDADO (ver ramo de erro de payResult acima).
-              if (paymentError.toLowerCase().contains('already paid') ||
-                  paymentError.toLowerCase().contains('already settled') ||
-                  paymentError.toLowerCase().contains('invoice already') ||
-                  paymentError.toLowerCase().contains('duplicate payment') ||
-                  paymentError.toLowerCase().contains('alreadyexists') ||
-                  paymentError.toLowerCase().contains('preimage request already exists')) {
-                var settled = false;
-                try {
-                  if (providerInvoicePaymentHash != null &&
-                      providerInvoicePaymentHash!.isNotEmpty) {
-                    final st = await breezProvider
-                        .checkPaymentStatus(providerInvoicePaymentHash!);
-                    settled = st['paid'] == true;
-                  }
-                } catch (_) {}
-                if (settled) {
-                  broLog('✅ Invoice já foi pago anteriormente E liquidado (exception, hash verificado)');
-                  paymentSuccess = true;
-                  break;
-                }
-                // v820e: mesma regra do ramo acima — pendente em voo não é
-                // sucesso nem licença pra invoice nova. Esperar e sair.
-                broLog('⚠️ v820e: "já pago" (exception) sem hash liquidado — aguardando pendente (não pagar de novo)');
-                if (await verifyPendingSparkPayment()) {
-                  paymentSuccess = true;
-                }
-                break;
-              }
-              if ((paymentError.contains('timeout') || paymentError.contains('Timeout')) &&
-                  await verifyPendingSparkPayment()) {
-                paymentSuccess = true;
-                break;
-              }
-              broLog('⚠️ Tentativa $attempt erro: $paymentError');
-            }
-            
-            if (attempt < 3) {
-              broLog('⏳ Aguardando 2s antes da próxima tentativa...');
-              await Future.delayed(const Duration(seconds: 2));
-            }
-          }
-        }
-      } catch (e) {
-        paymentError = e.toString();
-        broLog('⚠️ Erro geral ao pagar invoice: $e');
+      final historico = await carteira.listarHistoricoCompleto()
+          .timeout(const Duration(seconds: 15), onTimeout: () => null);
+      final id = widget.orderId;
+      final decisao = OrderProvider.decidirPagamentoDoProvedor(
+        historico: historico ?? const [],
+        orderId: id,
+        preimageValida: false,
+        historicoOk: historico != null,
+        tentativaLocalHash: ProviderPaymentGuard.attemptHashFor(id),
+        tentativasLocais: ProviderPaymentGuard.attemptHashesFor(id),
+        bloquearReenvio: ProviderPaymentGuard.hasIncompleteHistory(id) ||
+            ProviderPaymentGuard.isPaid(id),
+        hashInvoiceAtual: hash,
+        permitirPrimeiroEnvio: true,
+      );
+      if (decisao == DecisaoPagamentoProvedor.jaPago) {
+        await ProviderPaymentGuard.markPaid(id);
+        await _forceCompletedNoPayment();
+        return;
       }
-      
-      // Se o pagamento falhou, NÃO marcar como completed
-      if (!paymentSuccess) {
-        if (providerInvoicePaymentHash != null && providerInvoicePaymentHash!.isNotEmpty) {
-          try {
-            final breezProvider = context.read<BreezProvider>();
-            if (breezProvider.isInitialized) {
-              final status = await breezProvider.checkPaymentStatus(providerInvoicePaymentHash!);
-              if (status['paid'] == true) {
-                broLog('✅ Pagamento confirmado na checagem final por paymentHash');
-                paymentSuccess = true;
-              }
-            }
-          } catch (e) {
-            broLog('⚠️ Erro na checagem final de paymentHash: $e');
-          }
+      if (decisao == DecisaoPagamentoProvedor.esperar || !mounted) {
+        _aguardarVerificacao();
+        return;
+      }
+      final resultado = await carteira.enviarInvoiceDaOrdem(
+          id, providerInvoice!,
+          hashValidado: hash,
+          falhaConfirmada: decisao == DecisaoPagamentoProvedor.pagarDeNovo);
+      String? settledPreimage;
+      if (resultado?['success'] == true) {
+        settledPreimage = resultado?['payment']?['preimage'] as String?;
+      } else {
+        // Verificar o desfecho, nunca repetir o envio. O próximo sync ou
+        // a próxima confirmação pode reconciliar uma liquidação tardia.
+        final estado = await ProviderPaymentGuard.reconciliar(
+            id, carteira.consultaDeEnvios());
+        if (estado != Reconciliacao.jaPago) {
+          _aguardarVerificacao();
+          return;
         }
+        providerInvoicePaymentHash = ProviderPaymentGuard.attemptHashFor(id);
       }
 
-      if (!paymentSuccess) {
-        // v634: liberar o lock para permitir uma nova tentativa LEGÍTIMA depois.
-        // O hash tentado permanece registrado — se na verdade liquidou, a próxima
-        // entrada em _handleConfirmPayment detecta e bloqueia o 2º pagamento.
-        ProviderPaymentGuard.release(widget.orderId);
-        broLog('❌ Pagamento ao provedor FALHOU após 3 tentativas: $paymentError');
-        if (mounted) {
-          ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(l.tp('order_payment_failure_detail', {'error': paymentError})),
-              backgroundColor: Colors.red,
-              duration: const Duration(seconds: 8),
-            ),
-          );
-          setState(() {
-            _isConfirming = false;
-            _currentStatus = 'awaiting_confirmation';
-          });
-        }
-        return; // CRÍTICO: Não finalizar sem pagamento
-      }
 
       // v823a: o preimage nem sempre vem no retorno do sendPayment — quando a
       // liquidação confirma DEPOIS (pending→settled no verifyPending) ou o
@@ -5549,15 +5352,14 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       // ========== PAGAR TAXA DA PLATAFORMA ==========
       // NOTA: O ganho do provedor NÃO é registrado aqui - isso acontece no dispositivo do PROVEDOR
       // quando o SDK Breez detecta o pagamento recebido via invoice Lightning
-      {
+      final feeBasis = platformFeeBasisSats(order);
+      if (feeBasis != null) {
         final platformBalanceProvider = context.read<PlatformBalanceProvider>();
         
         // Calcular taxas usando constantes centralizadas do AppConfig
-        final totalSats = widget.amountSats.toDouble();
-        
-        // Taxa da plataforma: 2% do valor total (manutenção da plataforma)
+        // Taxa da plataforma: 2% da base, sem cobrar sobre as taxas.
         // Mínimo de 1 sat para garantir que a taxa sempre seja enviada
-        final platformFeeRaw = totalSats * AppConfig.platformFeePercent;
+        final platformFeeRaw = feeBasis * AppConfig.platformFeePercent;
         final platformFeeSats = platformFeeRaw.round() < 1 ? 1 : platformFeeRaw.round();
         final platformFee = platformFeeSats.toDouble();
         
@@ -5568,17 +5370,13 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
         broLog('💼 Preparando envio de taxa da plataforma...');
         broLog('   platformLightningAddress: "${AppConfig.platformLightningAddress}"');
         broLog('   platformFeeSats: $platformFeeSats');
-        broLog('   widget.amountSats: ${widget.amountSats}');
         
         if (AppConfig.platformLightningAddress.isNotEmpty && platformFeeSats > 0) {
           // v807: envio da taxa NÃO bloqueia mais o feedback final — o usuário
           // já esperou o pagamento do provedor; a taxa roda em background
           // (fire-and-forget) e só loga o resultado. Registro local
           // (addPlatformFee) continua síncrono logo abaixo.
-          unawaited(PlatformFeeService.sendPlatformFee(
-            orderId: widget.orderId,
-            totalSats: widget.amountSats,
-          ).then((feeSuccess) {
+          unawaited(requestOrderPlatformFee(order).then((feeSuccess) {
             if (!feeSuccess) {
               broLog('⚠️ Falha ao enviar taxa da plataforma');
             } else {
@@ -5621,12 +5419,6 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       }
     } catch (e) {
       broLog('❌ ERRO na confirmação: $e');
-      // v634: safety-net — se o lock foi adquirido mas NÃO chegamos a marcar como
-      // pago (markPaid), liberar para não travar futuras tentativas legítimas.
-      // Se já foi pago, isPaid continua true e release é no-op (não desfaz o pagamento).
-      if (!ProviderPaymentGuard.isPaid(widget.orderId)) {
-        ProviderPaymentGuard.release(widget.orderId);
-      }
       if (mounted) {
         // CRÍTICO: Reverter status visual para não travar a UI
         setState(() {
@@ -5645,6 +5437,8 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
           _currentStatus = 'awaiting_confirmation'; // Reverter para status anterior
         });
       }
+    } finally {
+      ProviderPaymentGuard.release(widget.orderId);
     }
   }
 
@@ -5729,6 +5523,10 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       broLog('🤖 [AutoPay] Modo automático — pulando confirmação do usuário');
     }
 
+    if (!ProviderPaymentGuard.tryAcquire(widget.orderId)) {
+      _aguardarVerificacao();
+      return;
+    }
     setState(() => _isPayingDisputeResolution = true);
 
     try {
@@ -5818,89 +5616,30 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
 
       // ========== PAGAR O INVOICE ==========
       if (!mounted) return;
-      broLog('⚡ [DisputePay] Pagando invoice ($paymentTarget): ${invoiceToPay.substring(0, 30)}...');
-      bool paymentSuccess = false;
-      String paymentError = '';
-
-      final breezProvider = context.read<BreezProvider>();
-
-      // 🛡️ v634: lock síncrono (antes de qualquer await de pagamento). tryAcquire
-      // retorna false se a ordem já foi paga ou se outro fluxo está pagando agora.
-      if (!ProviderPaymentGuard.tryAcquire(widget.orderId)) {
-        broLog('🛡️ [DisputePay] Pagamento já em andamento/concluído para ${widget.orderId.substring(0, 8)} — abortando');
-        if (mounted) {
-          ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          setState(() => _isPayingDisputeResolution = false);
-        }
+      final carteira = context.read<BreezProvider>();
+      final estado = await ProviderPaymentGuard.reconciliar(
+          widget.orderId, carteira.consultaDeEnvios());
+      if (estado == Reconciliacao.esperar) {
+        _aguardarVerificacao();
         return;
       }
-      // best-effort: registrar o paymentHash tentado (para re-checagem futura)
-      try {
-        if (breezProvider.isInitialized) {
-          final dec = await breezProvider.decodeInvoice(invoiceToPay);
-          final h = dec?['invoice']?['paymentHash']?.toString();
-          if (h != null && h.isNotEmpty) {
-            await ProviderPaymentGuard.recordAttempt(widget.orderId, h);
-          }
+      if (estado != Reconciliacao.jaPago) {
+        final resultado = await carteira.enviarInvoiceDaOrdem(
+            widget.orderId, invoiceToPay,
+            falhaConfirmada: estado == Reconciliacao.pagarDeNovo);
+        if (resultado?['success'] != true) {
+          _aguardarVerificacao();
+          return;
         }
-      } catch (_) {}
-
-      if (!breezProvider.isInitialized) {
-        paymentError = l.t('order_wallet_not_initialized');
-      } else {
-        for (int attempt = 1; attempt <= 3; attempt++) {
-          try {
-            Map<String, dynamic>? payResult;
-            String usedBackend = 'none';
-
-            if (breezProvider.isInitialized) {
-              broLog('⚡ [DisputePay] Tentativa $attempt/3: Pagando via Breez Spark...');
-              payResult = await breezProvider.payInvoice(invoiceToPay).timeout(
-                const Duration(seconds: 30),
-                onTimeout: () => {'success': false, 'error': 'timeout'},
-              );
-              usedBackend = 'Spark';
-            }
-
-            if (payResult != null && payResult['success'] == true) {
-              broLog('✅ [DisputePay] Invoice pago com sucesso via $usedBackend na tentativa $attempt!');
-              paymentSuccess = true;
-              break;
-            } else {
-              paymentError = payResult?['error']?.toString() ?? l.t('order_unknown_failure');
-              broLog('⚠️ [DisputePay] Tentativa $attempt falhou: $paymentError');
-            }
-          } catch (e) {
-            paymentError = e.toString();
-            broLog('⚠️ [DisputePay] Tentativa $attempt erro: $paymentError');
-          }
-
-          if (attempt < 3) {
-            await Future.delayed(const Duration(seconds: 2));
-          }
-        }
-      }
-
-      if (!paymentSuccess) {
-        // v634: liberar o lock para permitir nova tentativa legítima depois.
-        ProviderPaymentGuard.release(widget.orderId);
-        broLog('❌ [DisputePay] Pagamento FALHOU após 3 tentativas: $paymentError');
-        if (mounted) {
-          ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(l.tp('order_payment_failed_detail', {'error': paymentError})),
-              backgroundColor: Colors.red,
-              duration: const Duration(seconds: 8),
-            ),
-          );
-          setState(() => _isPayingDisputeResolution = false);
-        }
-        return;
       }
 
       // 🛡️ v634: pagamento CONFIRMADO — travar de forma persistente (anti gasto-duplo)
-      await ProviderPaymentGuard.markPaid(widget.orderId);
+      // v972: guardar o hash do pagamento que LIQUIDOU. Sem ele, o hash
+      // gravado continua o da tentativa antiga e a reconciliacao (que roda
+      // antes do 'ja pago -> pula') ve 'failed', limpa a flag e paga de novo.
+      await ProviderPaymentGuard.markPaid(widget.orderId,
+          paymentHash:
+              ProviderPaymentGuard.attemptHashFor(widget.orderId));
       broLog('✅ [DisputePay] Pagamento confirmado! Alvo: $paymentTarget');
 
       // ========== MARCAR COMO PAGO NO METADATA ==========
@@ -5915,28 +5654,19 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       }
 
       // ========== TAXA DA PLATAFORMA ==========
-      final platformBalanceProvider = context.read<PlatformBalanceProvider>();
-      final totalSats = widget.amountSats.toDouble();
-      final platformFeeRaw = totalSats * AppConfig.platformFeePercent;
-      final platformFeeSats = platformFeeRaw.round() < 1 ? 1 : platformFeeRaw.round();
-      final orderDescription = 'Ordem ${widget.orderId.substring(0, 8)} - R\$ ${widget.amountBrl.toStringAsFixed(2)}';
-
-      if (AppConfig.platformLightningAddress.isNotEmpty && platformFeeSats > 0) {
-        broLog('💼 [DisputePay] Enviando taxa da plataforma...');
-        final feeSuccess = await PlatformFeeService.sendPlatformFee(
-          orderId: widget.orderId,
-          totalSats: widget.amountSats,
-        );
-        if (!feeSuccess) {
-          broLog('⚠️ [DisputePay] Falha ao enviar taxa da plataforma');
+      final feeBasis = platformFeeBasisSats(order);
+      if (feeBasis != null) {
+        final platformBalanceProvider = context.read<PlatformBalanceProvider>();
+        final rounded = (feeBasis * AppConfig.platformFeePercent).round();
+        if (AppConfig.platformLightningAddress.isNotEmpty) {
+          await requestOrderPlatformFee(order);
         }
+        await platformBalanceProvider.addPlatformFee(
+          orderId: widget.orderId,
+          amountSats: rounded < 1 ? 1.0 : rounded.toDouble(),
+          orderDescription: 'Ordem ${widget.orderId.substring(0, 8)} - R\$ ${widget.amountBrl.toStringAsFixed(2)}',
+        );
       }
-
-      await platformBalanceProvider.addPlatformFee(
-        orderId: widget.orderId,
-        amountSats: platformFeeSats.toDouble(),
-        orderDescription: orderDescription,
-      );
 
       if (mounted) {
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -5956,10 +5686,6 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
       }
     } catch (e) {
       broLog('❌ [DisputePay] ERRO: $e');
-      // v634: safety-net — só liberar o lock se ainda NÃO marcou como pago.
-      if (!ProviderPaymentGuard.isPaid(widget.orderId)) {
-        ProviderPaymentGuard.release(widget.orderId);
-      }
       if (mounted) {
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -5970,6 +5696,8 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
         );
         setState(() => _isPayingDisputeResolution = false);
       }
+    } finally {
+      ProviderPaymentGuard.release(widget.orderId);
     }
   }
 
@@ -6024,7 +5752,9 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        isUserFavor
+                        resolution['semCulpado'] == true
+                            ? l.t('dispute_resolved_no_fault')
+                            : isUserFavor
                             ? l.t('order_resolved_in_your_favor')
                             : _disputePaymentPending
                                 ? l.t('order_resolved_provider_pending')
@@ -6160,7 +5890,7 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        dispute?.status == 'in_review' ? l.t('order_dispute_in_review') : l.t('order_dispute_open'),
+                        l.t('order_dispute_open'),
                         style: const TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.bold,
@@ -6169,9 +5899,7 @@ class _OrderStatusScreenState extends State<OrderStatusScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        dispute?.status == 'in_review'
-                            ? l.t('order_mediator_reviewing')
-                            : l.t('order_awaiting_mediator'),
+                        l.t('order_awaiting_mediator'),
                         style: const TextStyle(fontSize: 14, color: Colors.white70),
                       ),
                     ],

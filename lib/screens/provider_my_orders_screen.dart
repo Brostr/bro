@@ -6,6 +6,7 @@ import '../providers/order_provider.dart';
 import '../services/nostr_service.dart';
 import '../models/order.dart';
 import '../config.dart';
+import '../utils/provider_credit.dart';
 import 'provider_order_detail_screen.dart';
 
 /// Helper para substring seguro - evita RangeError em strings curtas
@@ -66,6 +67,33 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
     }).toList();
   }
 
+  /// v891: histórico completo do provedor.
+  ///
+  /// Antes a aba "Minhas" mostrava SÓ `accepted` + `awaiting_confirmation`.
+
+  /// nenhuma tela as listava junto — parecia que o histórico tinha sido
+  /// apagado. A tela de histórico separada também filtrava só
+  /// `completed`/`liquidated`, deixando `disputed` e `cancelled` de fora.
+  ///
+  /// Agora: tudo que é do provedor e NÃO está ativo, mais recente primeiro.
+  List<Order> _getHistoryOrders(OrderProvider orderProvider) {
+    final nostrPubkey = _nostrService.publicKey;
+    if (nostrPubkey == null || nostrPubkey.isEmpty) return [];
+
+    return orderProvider.orders.where((order) {
+      if (order.metadata?['lostRace'] == true) return false;
+      if (order.providerId != nostrPubkey) return false;
+      // Ativas ficam na seção de cima.
+      if (order.status == 'accepted' || order.status == 'awaiting_confirmation') {
+        return false;
+      }
+      // Rascunhos locais não são histórico.
+      if (order.status == 'draft') return false;
+      return true;
+    }).toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  }
+
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context)!;
@@ -96,26 +124,68 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
       body: Consumer<OrderProvider>(
         builder: (context, orderProvider, child) {
           final myOrders = _getMyOrders(orderProvider);
+          final historyOrders = _getHistoryOrders(orderProvider);
           
-          broLog('📦 Total de ordens aceitas: ${myOrders.length}');
+          broLog('📦 Total de ordens aceitas: ${myOrders.length} ativas, ${historyOrders.length} no histórico');
 
-          if (myOrders.isEmpty) {
+          if (myOrders.isEmpty && historyOrders.isEmpty) {
             return _buildEmptyView(l);
           }
 
+          // v891: ativas primeiro, depois o histórico completo. Antes a tela
+          // mostrava só as ativas e o histórico parecia apagado.
           return RefreshIndicator(
             onRefresh: _refreshOrders,
             color: Colors.orange,
             child: ListView.builder(
               padding: const EdgeInsets.all(16),
-              itemCount: myOrders.length,
+              itemCount: myOrders.length +
+                  historyOrders.length +
+                  (historyOrders.isNotEmpty ? 1 : 0),
               itemBuilder: (context, index) {
-                final order = myOrders[index];
-                return _buildOrderCard(order, l);
+                if (index < myOrders.length) {
+                  return _buildOrderCard(myOrders[index], l);
+                }
+                final historyIndex = index - myOrders.length;
+                if (historyIndex == 0) {
+                  return _buildHistoryHeader(historyOrders.length, l);
+                }
+                return _buildOrderCard(historyOrders[historyIndex - 1], l);
               },
             ),
           );
         },
+      ),
+    );
+  }
+
+  /// Separador entre as ordens ativas e o histórico.
+  Widget _buildHistoryHeader(int count, AppLocalizations l) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 12),
+      child: Row(
+        children: [
+          const Expanded(child: Divider(color: Colors.white24)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.history, size: 16, color: Colors.white54),
+                const SizedBox(width: 6),
+                Text(
+                  '${l.t('prov_hist_title')} ($count)',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Expanded(child: Divider(color: Colors.white24)),
+        ],
       ),
     );
   }
@@ -165,7 +235,11 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
   }
 
   Widget _buildOrderCard(Order order, AppLocalizations l) {
-    final statusInfo = _getStatusInfo(order.status, l);
+    final credited = hasProviderCredit(order.metadata);
+    final statusInfo = _getStatusInfo(order, l);
+    final currency = order.currency.toUpperCase();
+    final symbol = currency == 'BRL' ? r'R$' : currency;
+    final fee = (order.amount * AppConfig.providerFeePercent).toStringAsFixed(2);
     final timeAgo = _getTimeAgo(order.createdAt, l);
 
     return Container(
@@ -263,11 +337,13 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  l.tp('prov_my_fee', {'amount': (order.amount * AppConfig.providerFeePercent).toStringAsFixed(2)}),
-                  style: const TextStyle(
-                    color: Colors.green,
+                  credited
+                      ? "${l.t('prov_hist_earning')}: $symbol $fee"
+                      : "${l.t('prov_det_fee_estimate')}: $symbol $fee",
+                  style: TextStyle(
+                    color: credited ? Colors.green : Colors.white54,
                     fontSize: 14,
-                    fontWeight: FontWeight.bold,
+                    fontWeight: credited ? FontWeight.bold : FontWeight.normal,
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -330,7 +406,9 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
     );
   }
 
-  Map<String, dynamic> _getStatusInfo(String status, AppLocalizations l) {
+  Map<String, dynamic> _getStatusInfo(Order order, AppLocalizations l) {
+    final status = order.status;
+    final credited = hasProviderCredit(order.metadata);
     switch (status) {
       case 'accepted':
         return {
@@ -344,9 +422,40 @@ class _ProviderMyOrdersScreenState extends State<ProviderMyOrdersScreen> {
         return {
           'label': l.t('prov_ord_status_waiting'),
           'title': l.t('prov_my_receipt_sent'),
-          'description': l.t('prov_my_waiting_confirm'),
+          'description': l.t(credited ? 'prov_det_credit_seen' : 'prov_my_waiting_confirm'),
           'icon': Icons.hourglass_empty,
           'color': Colors.purple,
+        };
+      // v891: status terminais agora aparecem no histórico desta tela.
+      case 'completed':
+      case 'liquidated':
+        final elapsed = status == 'liquidated';
+        final mediated = !elapsed && providerClosureWasMediated(order.metadata);
+        final label = l.t(elapsed
+            ? 'prov_hist_status_liquidated'
+            : mediated ? 'prov_hist_status_disputed' : 'prov_hist_status_completed');
+        return {
+          'label': label,
+          'title': elapsed ? l.t('prov_det_step_elapsed') : label,
+          'description': l.t(credited ? 'prov_det_credit_seen' : 'prov_det_credit_unverified'),
+          'icon': elapsed ? Icons.timer : mediated ? Icons.gavel : Icons.check_circle,
+          'color': credited ? Colors.green : Colors.blueGrey,
+        };
+      case 'disputed':
+        return {
+          'label': l.t('prov_hist_status_disputed'),
+          'title': l.t('prov_hist_status_disputed'),
+          'description': '',
+          'icon': Icons.gavel,
+          'color': Colors.orange,
+        };
+      case 'cancelled':
+        return {
+          'label': l.t('prov_hist_status_cancelled'),
+          'title': l.t('prov_hist_status_cancelled'),
+          'description': '',
+          'icon': Icons.cancel,
+          'color': Colors.red,
         };
       default:
         return {

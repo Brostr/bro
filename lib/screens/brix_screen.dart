@@ -657,6 +657,9 @@ class _BrixScreenState extends State<BrixScreen> {
         _error = result.error ?? loc.t('brix_error_verify');
       }
     });
+    // v991: o servidor não devolve o contato; sem gravar aqui, o novo
+    // celular/email sumia da tela ao reabrir o app.
+    if (result.success) await _saveBrixLocal();
   }
 
   void _cancelEdit() {
@@ -668,20 +671,6 @@ class _BrixScreenState extends State<BrixScreen> {
       _editDevCode = null;
       _error = null;
     });
-  }
-
-  String _maskPhone(String phone) {
-    if (phone.length <= 4) return '****${phone.substring(phone.length - 2)}';
-    return '${phone.substring(0, 3)}****${phone.substring(phone.length - 2)}';
-  }
-
-  String _maskEmail(String email) {
-    final parts = email.split('@');
-    if (parts.length != 2) return '****';
-    final name = parts[0];
-    final domain = parts[1];
-    if (name.length <= 2) return '**@$domain';
-    return '${name.substring(0, 2)}****@$domain';
   }
 
   
@@ -1452,15 +1441,21 @@ class _BrixScreenState extends State<BrixScreen> {
                   ),
                   const SizedBox(height: 14),
 
-                  // Phone info
-                  if (_registeredPhone != null && _registeredPhone!.isNotEmpty) ...[
-                    _buildInfoRow(Icons.phone, loc.t('brix_info_phone'), _maskPhone(_registeredPhone!)),
+                  // Todas as formas de te enviar sats, completas: quem esqueceu o contato precisa ver qual é.
+                  if (_brixAddress != null && _brixAddress!.isNotEmpty) ...[
+                    _buildInfoRow(Icons.flash_on, loc.t('brix_info_address'), _brixAddress!),
                     const SizedBox(height: 8),
                   ],
-
-                  // Email info
+                  if (_username != null && _username!.isNotEmpty) ...[
+                    _buildInfoRow(Icons.alternate_email, loc.t('brix_info_username'), _username!),
+                    const SizedBox(height: 8),
+                  ],
+                  if (_registeredPhone != null && _registeredPhone!.isNotEmpty) ...[
+                    _buildInfoRow(Icons.phone, loc.t('brix_info_phone'), _registeredPhone!),
+                    const SizedBox(height: 8),
+                  ],
                   if (_registeredEmail != null && _registeredEmail!.isNotEmpty) ...[
-                    _buildInfoRow(Icons.email, loc.t('brix_info_email'), _maskEmail(_registeredEmail!)),
+                    _buildInfoRow(Icons.email, loc.t('brix_info_email'), _registeredEmail!),
                     const SizedBox(height: 8),
                   ],
 

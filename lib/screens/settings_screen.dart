@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:bro_app/services/log_utils.dart';
 import 'package:http/http.dart' as http;
 import '../config.dart';
+import '../services/nip44_service.dart';
 import '../services/storage_service.dart';
 import '../services/version_check_service.dart';
 import '../providers/breez_provider.dart';
@@ -1317,7 +1318,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             await versionService.checkForUpdate(force: true);
                             if (!mounted) return;
                             if (versionService.updateAvailable) {
-                              versionService.showUpdateDialog(context);
+                              versionService.showUpdateDialog(context, force: true);
                             } else {
                               // Show dialog with option to download/reinstall anyway
                               final loc = AppLocalizations.of(context);
@@ -1419,6 +1420,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                         if (confirm == true) {
                           // Fazer logout
+                          // v983 [N1]: limpar o cache da chave de conversa
+                          // NIP-44 (a privkey do usuario que saiu nao pode
+                          // continuar indexando o mapa).
+                          Nip44Service.clearConversationKeyCache();
                           await StorageService().logout();
                           
                           // Navegar para login e remover todas as rotas

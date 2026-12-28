@@ -8,6 +8,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:async';
 import '../providers/order_provider.dart';
+import '../utils/provider_credit.dart';
 import '../providers/collateral_provider.dart';
 import '../providers/breez_provider_export.dart';
 import '../services/escrow_service.dart';
@@ -20,6 +21,8 @@ import '../config.dart';
 import '../l10n/app_localizations.dart';
 import '../widgets/dispute_chat.dart';
 import '../utils/image_compress.dart';
+import '../utils/pix_e2e.dart';
+import '../utils/proof_payload.dart';
 /// Tela de detalhes da ordem para o provedor
 /// Mostra dados de pagamento (PIX/boleto) e permite aceitar e enviar comprovante
 class ProviderOrderDetailScreen extends StatefulWidget {
@@ -592,10 +595,12 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(newStatus == 'completed'
-                  ? AppLocalizations.of(context)!.t('prov_det_user_confirmed')
-                  : AppLocalizations.of(context)!.t('prov_det_auto_settled')),
-              backgroundColor: Colors.green,
+              content: Text(AppLocalizations.of(context).t(
+                hasProviderCredit(_orderDetails?['metadata'])
+                    ? 'prov_det_credit_seen'
+                    : newStatus == 'completed' ? 'prov_det_closed_notice' : 'prov_det_auto_settled',
+              )),
+              backgroundColor: Colors.blueGrey,
               duration: const Duration(seconds: 5),
             ),
           );
@@ -1037,9 +1042,18 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
   }
 
   Future<void> _uploadReceipt() async {
-    // Verificar se tem imagem OU código
-    if (_receiptImage == null && _confirmationCodeController.text.trim().isEmpty) {
-      _showError(AppLocalizations.of(context)!.t('prov_det_select_receipt'));
+    // v890 [CRÍTICO]: a FOTO do comprovante é obrigatória.
+    //
+    // Antes aceitávamos só o código de confirmação e, quando não havia imagem,
+    // o código era publicado no campo `proofImage` (linha ~1179). O comprador
+    // recebia um base64 curto que não é imagem e a tela mostrava "Erro ao
+
+
+    //
+    // O código/E2E ID continua sendo coletado (vai em `e2eId`), mas NÃO
+    // substitui a prova visual: sem foto não há como o comprador confirmar.
+    if (_receiptImage == null) {
+      _showError(AppLocalizations.of(context)!.t('prov_det_receipt_photo_required'));
       return;
     }
 
@@ -1073,6 +1087,23 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
       String proofImageBase64 = '';
       String confirmationCode = _confirmationCodeController.text.trim();
       String e2eId = _e2eIdController.text.trim(); // v236
+
+      // v890b: o código de confirmação deixou de ir no campo `proofImage`
+
+      // a tela de disputa valida `e2eId` contra o padrão do Banco Central e
+      // marcaria "E2E INVÁLIDO — provavelmente fabricado" (-0,30) para um
+      // provedor honesto que só digitou um código qualquer.
+      //
+      // Regra: só promove a `e2eId` se o formato for realmente de E2E.
+      // Caso contrário vai em `confirmationCode`, campo próprio, exibido ao
+      // comprador e à mediadora como "código informado pelo provedor".
+      // v890d: usa o parser oficial do BCB (lib/utils/pix_e2e.dart).
+      // A regex antiga exigia segundos e rejeitava todo E2E verdadeiro.
+      final bcbE2e = PixE2e.isValid(confirmationCode);
+      if (e2eId.isEmpty && confirmationCode.isNotEmpty && bcbE2e) {
+        e2eId = confirmationCode;
+        confirmationCode = '';
+      }
       
       if (_receiptImage != null) {
         // Converter imagem para base64 para publicar no Nostr.
@@ -1085,6 +1116,13 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
         proofImageBase64 = compressImageToBase64ForNip44(bytes);
         final sizeKB = (proofImageBase64.length * 3 / 4 / 1024).round();
         broLog('📸 Comprovante: ${sizeKB}KB em base64 (${proofImageBase64.length} chars, teto NIP-44 ${kNip44MaxImageBase64})');
+      }
+
+      // v890: sem imagem não publica. O gate em _uploadReceipt já barra, mas
+      // repetimos aqui porque _doUploadReceipt também é chamado pelo retry.
+      if (proofImageBase64.isEmpty) {
+        _showError(AppLocalizations.of(context)!.t('prov_det_receipt_photo_required'));
+        return;
       }
 
       // ========== GERAR INVOICE AUTOMATICAMENTE ==========
@@ -1176,9 +1214,10 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
         broLog('📤 [UPLOAD] Tentativa $attempt/2 de publicar comprovante...');
         success = await orderProvider.completeOrderAsProvider(
           widget.orderId, 
-          proofImageBase64.isNotEmpty ? proofImageBase64 : confirmationCode,
+          proofImageBase64,
           providerInvoice: generatedInvoice,
           e2eId: e2eId.isNotEmpty ? e2eId : null, // v236
+          confirmationCode: confirmationCode.isNotEmpty ? confirmationCode : null, // v890b
         );
         if (success) break;
         if (attempt < 2) {
@@ -1722,12 +1761,12 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
     final totalGanho = providerFee;
     final metadata = _orderDetails?['metadata'] as Map<String, dynamic>?;
     final proofImage = _providerProofImage ?? metadata?['paymentProof'] as String?;
-    final createdAt = _orderDetails?['createdAt'] != null 
-        ? DateTime.tryParse(_orderDetails!['createdAt'].toString())
-        : null;
     final status = _orderDetails?['status'] as String? ?? '';
     final isLiquidated = status == 'liquidated';
-    final cardColor = isLiquidated ? Colors.purple : Colors.green;
+    final l = AppLocalizations.of(context);
+    final credited = hasProviderCredit(metadata);
+    final mediated = providerClosureWasMediated(metadata) || _disputeResolution != null;
+    final cardColor = isLiquidated ? Colors.purple : mediated ? Colors.orange : Colors.blueGrey;
     
     return Column(
       children: [
@@ -1746,13 +1785,15 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
           child: Column(
             children: [
               Icon(
-                isLiquidated ? Icons.electric_bolt : Icons.check_circle, 
+                isLiquidated ? Icons.timer : mediated ? Icons.gavel : Icons.check_circle,
                 color: cardColor, 
                 size: 64,
               ),
               const SizedBox(height: 16),
               Text(
-                isLiquidated ? AppLocalizations.of(context)!.t('prov_det_auto_settled_title') : AppLocalizations.of(context)!.t('prov_det_completed_title'),
+                l.t(isLiquidated ? 'prov_det_auto_settled_title'
+                    : mediated ? 'prov_hist_status_disputed' : 'prov_det_completed_title'),
+                textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 24,
@@ -1761,9 +1802,8 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                isLiquidated 
-                    ? AppLocalizations.of(context)!.t('prov_det_no_confirm_36h')
-                    : AppLocalizations.of(context)!.t('prov_det_user_confirmed_msg'),
+                l.t(credited ? 'prov_det_credit_seen' : 'prov_det_credit_unverified'),
+                textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70, fontSize: 14),
               ),
               const SizedBox(height: 24),
@@ -1812,9 +1852,9 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
               const Divider(color: Colors.white24),
               const SizedBox(height: 8),
               _buildFinancialRow(
-                AppLocalizations.of(context)!.tp('prov_det_your_earning', {'percent': EscrowService.providerFeePercent.toString()}), 
-                '+ ${_fmtCur(totalGanho)}', 
-                Colors.green,
+                credited ? l.tp('prov_det_your_earning', {'percent': EscrowService.providerFeePercent.toString()}) : l.t('prov_det_fee_estimate'),
+                credited ? '+ ${_fmtCur(totalGanho)}' : _fmtCur(totalGanho),
+                credited ? Colors.green : Colors.white70,
                 bold: true,
               ),
             ],
@@ -1823,7 +1863,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
         const SizedBox(height: 20),
         
         // Timeline de etapas
-        _buildCompletedTimeline(createdAt),
+        _buildCompletedTimeline(isLiquidated, mediated),
         const SizedBox(height: 20),
         
         // Ver comprovante (se existir)
@@ -1839,7 +1879,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label, style: const TextStyle(color: Colors.white60, fontSize: 14)),
+        Flexible(child: Text(label, style: const TextStyle(color: Colors.white60, fontSize: 14))),
         Text(
           value,
           style: TextStyle(
@@ -1852,7 +1892,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
     );
   }
   
-  Widget _buildCompletedTimeline(DateTime? createdAt) {
+  Widget _buildCompletedTimeline(bool elapsed, bool mediated) {
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -1876,7 +1916,9 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
           _buildTimelineStep(AppLocalizations.of(context)!.t('prov_det_step_accepted'), true),
           _buildTimelineStep(AppLocalizations.of(context)!.t('prov_det_step_paid'), true),
           _buildTimelineStep(AppLocalizations.of(context)!.t('prov_det_step_receipt'), true),
-          _buildTimelineStep(AppLocalizations.of(context)!.t('prov_det_step_confirmed'), true, isLast: true),
+          _buildTimelineStep(AppLocalizations.of(context).t(elapsed
+              ? 'prov_det_step_elapsed'
+              : mediated ? 'prov_hist_status_disputed' : 'prov_det_step_closed'), true, isLast: true),
         ],
       ),
     );
@@ -1943,55 +1985,83 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
   }
   
   void _showProofImage(String base64Image) {
-    try {
-      // v857: base64Decode pode lançar FormatException em prova truncada
-      // (NIP-44 de build antigo > 65535 bytes). Antes a exceção subia e a
-      // tela ficava preta; agora cai no aviso legível.
-      final imageBytes = base64Decode(base64Image);
-      final screenHeight = MediaQuery.of(context).size.height;
+    // v890: o comprovante pode ser texto (builds antigos publicavam o código
+    // de confirmação no campo da foto). Renderizamos como texto em vez de
+    // falhar com "erro ao carregar".
+    final payload = ProofPayload.classify(base64Image);
+
+    if (payload.isText) {
       showDialog(
         context: context,
-        builder: (context) => Dialog(
+        builder: (context) => AlertDialog(
           backgroundColor: const Color(0xFF1A1A1A),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: screenHeight * 0.85),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                AppBar(
-                  backgroundColor: Colors.transparent,
-                  title: Text(AppLocalizations.of(context)!.t('prov_det_receipt_title')),
-                  leading: IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
-                  ),
+          title: Text(AppLocalizations.of(context)!.t('prov_det_receipt_title')),
+          content: SelectableText(
+            payload.text!,
+            style: const TextStyle(
+              color: Colors.white,
+              fontFamily: 'monospace',
+              fontSize: 16,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    if (payload.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context)!.t('prov_det_error_load_receipt'))),
+      );
+      return;
+    }
+
+    final imageBytes = payload.imageBytes!;
+    final screenHeight = MediaQuery.of(context).size.height;
+    showDialog(
+      context: context,
+      builder: (context) => Dialog(
+        backgroundColor: const Color(0xFF1A1A1A),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: screenHeight * 0.85),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AppBar(
+                backgroundColor: Colors.transparent,
+                title: Text(AppLocalizations.of(context)!.t('prov_det_receipt_title')),
+                leading: IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.pop(context),
                 ),
-                Flexible(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(16),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: Image.memory(
-                        imageBytes,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) => Center(
-                          child: Text(AppLocalizations.of(context)!.t('prov_det_image_error'),
-                              style: TextStyle(color: Colors.white70)),
-                        ),
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.memory(
+                      imageBytes,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Center(
+                        child: Text(AppLocalizations.of(context)!.t('prov_det_image_error'),
+                            style: TextStyle(color: Colors.white70)),
                       ),
                     ),
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
-      );
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(AppLocalizations.of(context)!.t('prov_det_error_load_receipt'))),
-      );
-    }
+      ),
+    );
   }
 
   Widget _buildAmountCard(double amount, double fee) {
@@ -2212,7 +2282,9 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
                     Text(
                       isProviderFavor
                           ? AppLocalizations.of(context)!.t('prov_det_resolved_your_favor')
-                          : AppLocalizations.of(context)!.t('prov_det_resolved_user_favor'),
+                          : resolution['semCulpado'] == true
+                              ? AppLocalizations.of(context)!.t('dispute_resolved_no_fault')
+                              : AppLocalizations.of(context)!.t('prov_det_resolved_user_favor'),
                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                   ],
@@ -2395,8 +2467,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
           'color': Colors.blue,
         };
       case 'payment_received':
-        // v725: status cru aparecia na tela de aceite (screenshot da Carol).
-        // payment_received = o usuário já depositou os sats da ordem.
+        // Estado da oferta, não um recebimento na carteira da provedora.
         return {
           'title': AppLocalizations.of(context)!.t('prov_det_status_payment_received'),
           'description': AppLocalizations.of(context)!.t('prov_det_status_payment_received_desc'),
@@ -2717,7 +2788,8 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                AppLocalizations.of(context)!.t('prov_det_user_confirm_msg'),
+                AppLocalizations.of(context).t(hasProviderCredit(metadata)
+                    ? 'prov_det_credit_seen' : 'prov_det_user_confirm_msg'),
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white70, fontSize: 14),
               ),
@@ -2905,7 +2977,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(AppLocalizations.of(context)!.t('prov_det_auto_settle_done')),
-              backgroundColor: Colors.green,
+              backgroundColor: Colors.blueGrey,
             ),
           );
         } else {
@@ -3537,10 +3609,13 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
           const SizedBox(height: 16),
           
           // Botão de enviar
+          // v890c: desabilitado sem foto. Antes o provedor preenchia só o
+          // código, tocava em enviar e recebia um erro — sem entender que
+          // precisava anexar imagem. Desabilitar mostra a regra antes do erro.
           SizedBox(
             width: double.infinity,
             child: ElevatedButton.icon(
-              onPressed: _isUploading ? null : _uploadReceipt,
+              onPressed: (_isUploading || _receiptImage == null) ? null : _uploadReceipt,
               icon: _isUploading
                   ? const SizedBox(
                       width: 20,
@@ -3551,11 +3626,21 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
               label: Text(_isUploading ? AppLocalizations.of(context)!.t('prov_det_sending') : AppLocalizations.of(context)!.t('prov_det_send_receipt')),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.green,
+                disabledBackgroundColor: Colors.white12,
+                disabledForegroundColor: Colors.white38,
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
               ),
             ),
           ),
+          if (_receiptImage == null) ...[
+            const SizedBox(height: 8),
+            Text(
+              AppLocalizations.of(context)!.t('prov_det_receipt_photo_required'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.orange, fontSize: 12, height: 1.4),
+            ),
+          ],
         ],
       ),
     );

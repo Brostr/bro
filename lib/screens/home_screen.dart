@@ -5,10 +5,12 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'package:bro_app/services/tor_service.dart';
 import 'package:intl/intl.dart';
 import '../l10n/app_localizations.dart';
 import '../providers/breez_provider_export.dart';
 import '../providers/order_provider.dart';
+import '../services/nip44_service.dart';
 import '../services/bitcoin_price_service.dart';
 import '../providers/locale_provider.dart';
 import '../services/storage_service.dart';
@@ -33,6 +35,8 @@ import '../models/order.dart';
 import '../models/notification_item.dart';
 import '../services/chat_service.dart';
 import '../config/payment_methods.dart';
+import '../utils/order_sort.dart';
+import '../widgets/divisoria_encerradas.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({Key? key}) : super(key: key);
@@ -68,6 +72,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   VoidCallback? _marketplacePaymentsListener;
 
   @override
+  /// v971: o aviso de Tor sem daemon aparece UMA vez por sessao.
+  bool _torAvisoMostrado = false;
+
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
@@ -89,9 +96,58 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _checkSeedMigration(); // v748: seed legada no aparelho? perguntar UMA vez (A3)
       _checkMediationDebt(); // v709: aviso de cobrança de mediação pendente
       _checkAdminPaymentRequest(); // v728: mediação quer te pagar → gerar invoice
+      _checkTorSemDaemon(); // v971: Tor ligado sem Orbot trava o app
       // Start BRIX invoice relay service (global, any screen)
       BrixRelayService().start(context);
     });
+  }
+
+  /// v971: avisa quando o Tor esta ligado mas o Orbot nao responde.
+  ///
+  /// ## Por que existe
+  ///
+  /// Com Tor ligado e Orbot fora, o app tenta sair por um proxy que nao
+  /// existe: preco do BTC preso, relays sem resposta, ordem que nao publica.
+  /// A tela de privacidade avisa, mas quem ligou o Tor raramente volta la.
+  ///
+  /// Pop-up unico por sessao, sem botao de acao ? so informa e some.
+  Future<void> _checkTorSemDaemon() async {
+    try {
+      final tor = TorService.instance;
+      if (!tor.isEnabled) return;
+      // `recheck` consulta o daemon de verdade (socket TCP local).
+      final ok = await tor.recheck();
+      if (ok || !mounted) return;
+      if (_torAvisoMostrado) return;
+      _torAvisoMostrado = true;
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1A1A2E),
+          icon: const Icon(Icons.warning_amber_rounded,
+              color: Colors.amber, size: 32),
+          title: Text(AppLocalizations.of(ctx).t('tor_off_dialog_title'),
+              style: const TextStyle(color: Colors.white, fontSize: 17)),
+          // v1003: no iPhone o Orbot é VPN (não há porta para "responder");
+          // o texto antigo, sem acentos e com "?" no lugar do travessão,
+          // mandava procurar um proxy que lá não existe.
+          content: Text(
+            AppLocalizations.of(ctx).t(tor.modoVpn
+                ? 'tor_off_dialog_vpn'
+                : 'tor_off_dialog_socks'),
+            style: const TextStyle(color: Colors.white70, fontSize: 14),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(AppLocalizations.of(ctx).t('understood'),
+                  style: const TextStyle(color: Colors.amber)),
+            ),
+          ],
+        ),
+      );
+    } catch (_) {}
   }
 
   /// v748 (auditoria A3): se há uma seed LEGADA no aparelho (de uma conta
@@ -321,9 +377,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // v983: gravar o que esta pendente ao sair do primeiro plano. Sem isto,
+    // uma mudanca feita segundos antes de o usuario trocar de app podia
+    // ficar so na memoria.
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      try {
+        context.read<OrderProvider>().flushSaveForLifecycle();
+      } catch (_) {}
+    }
     if (state == AppLifecycleState.resumed) {
       // Restart relay service when app comes back to foreground
       BrixRelayService().restart(context);
+      // v964: o celular pode ter trocado de rede enquanto estava fora
+      // (Wi-Fi -> 4G, elevador, metro). O veredito de saude dos relays
+      // nao vale mais ? zerar evita ficar 5 min sem publicar.
+      NostrOrderService.resetRelayHealth();
       // v599: retry Breez SDK init on resume if previous attempt failed.
       // Previously a one-shot attempt in initState would leave the wallet
       // permanently disconnected until app restart if it timed out or hit
@@ -617,6 +687,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           // falso pra sempre e o FeeReconcile adiava eternamente (taxas órfãs
           // eb547393/c705cc55 nunca quitavam, em qualquer versão).
           PlatformFeeService.setWalletHistoryFetcher(() => breezProvider.getAllPayments());
+          PlatformFeeService.setInvoiceDecoder(breezProvider.decodeInvoice);
           broLog('💼 PlatformFeeService callback + history fetcher configurados');
 
           // v876: reprocessa fatias da fundação que falharam em sessões
@@ -787,7 +858,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // force=true caía só no fetchOrders() (reload local/API) e o sync com
         // os relays NUNCA rodava no gesto — usuário puxava 4x, via "dados
         // atualizados" e nada mudava (o sync real só vinha no timer de 45s).
-        if (force) orderProvider.syncOrdersFromNostr(force: true),
+        // v983 [P6]: pull-to-refresh explicito = unico lugar que zera o cache.
+        if (force) orderProvider.syncOrdersFromNostr(force: true, invalidateCache: true),
         if (force) orderProvider.fetchOrders(),
         if (!force) orderProvider.syncOrdersFromNostr(), // usa throttle interno
       ]);
@@ -1500,7 +1572,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           Builder(
             builder: (context) {
               // myCreatedOrders já retorna apenas ordens onde userPubkey == currentUser
-              final myOrders = orderProvider.myCreatedOrders;
+              // v999: em aberto primeiro; concluídas/canceladas/resolvidas abaixo.
+              final myOrders = ordenarAbertasPrimeiro(
+                orderProvider.myCreatedOrders,
+                status: (o) => o.status,
+                criadaEm: (o) => o.createdAt,
+                metadata: (o) => o.metadata,
+              );
               
               if (myOrders.isEmpty) {
                 // v448: Se ainda não completou o sync inicial, mostrar "sincronizando"
@@ -1535,6 +1613,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   child: const EmptyTransactionState(),
                 );
               }
+              final encerradasDesde = inicioDasEncerradas(
+                myOrders,
+                status: (o) => o.status,
+                metadata: (o) => o.metadata,
+              );
               return ListView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
@@ -1546,15 +1629,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   // ARS pra Transf 3.0, USD pra dolar, etc) — antes mostrava
                   // sempre no _currencyFormat do display do usuario, o que
                   // misturava as moedas no historico.
-                  return TransactionCard(
+                  final card = TransactionCard(
                     title: PaymentMethods.displayName(order.billType),
                     amount: PaymentMethods.formatAmount(order.amount, order.currency),
                     status: order.status,
                     statusLabel: _getStatusLabel(order.status, metadata: order.metadata),
                     orderId: order.id,
+                    criadaEm: order.createdAt,
                     onTap: () {
                       _showOrderDetails(order);
                     },
+                  );
+                  if (index != encerradasDesde) return card;
+                  // v1002: linha entre as em aberto e as encerradas.
+                  return Column(
+                    children: [
+                      DivisoriaDeEncerradas(
+                        texto: AppLocalizations.of(context)
+                            .t('orders_closed_divider'),
+                      ),
+                      card,
+                    ],
                   );
                 },
               );
@@ -1782,6 +1877,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         return t.t('home_status_cancelled');
       case 'disputed':
+        // v893: disputa ENCERRADA continua com status 'disputed' (terminal
+        // correto). Se já foi resolvida, mostrar "Resolvida por mediação" em
+        // vez de "Em disputa" — antes o app publicava 'cancelled' e o
+
+        if (metadata?['wasDisputed'] == true ||
+            metadata?['disputeResolvedAt'] != null ||
+            metadata?['resolutionOutcome'] != null) {
+          return t.t('home_status_resolved');
+        }
         return t.t('home_status_in_dispute');
       case 'failed':
         return t.t('home_status_failed');
@@ -2154,6 +2258,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (result == 'logout' && mounted) {
       final orderProvider = context.read<OrderProvider>();
       await orderProvider.clearAllOrders();
+
+      // v983 [N1]: limpar o cache da chave de conversa NIP-44. Sem isso, a
+      // privkey do usuario que saiu continua indexando o mapa e um segundo
+      // usuario no mesmo aparelho herdaria entradas que nao sao dele.
+      Nip44Service.clearConversationKeyCache();
 
       final storage = StorageService();
       await storage.logout();

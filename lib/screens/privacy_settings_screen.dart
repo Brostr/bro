@@ -1,9 +1,38 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'dart:io' show Platform;
 import '../l10n/app_localizations.dart';
 import '../services/storage_service.dart';
 import '../services/biometric_lock_service.dart';
 import '../services/tor_service.dart';
+
+/// v1003: chave do texto do Tor na tela, pelo estado REAL.
+///
+/// Caso 09/12 (iPhone, v992, Orbot conectado em modo VPN): o placar dizia
+/// "Tor ativo - IP oculto" e somava 25 pontos só porque o botão estava
+/// ligado, enquanto a linha do Tor dizia "Orbot não detectado".
+@visibleForTesting
+String chaveDoEstadoTor({
+  required bool ligado,
+  required bool protegendo,
+  required bool precisaReiniciar,
+  required bool modoVpn,
+}) {
+  if (!ligado) return 'privacy_hides_real_ip';
+  if (precisaReiniciar) return 'privacy_tor_restart_needed';
+  if (protegendo) return 'privacy_ip_hidden';
+  return modoVpn ? 'privacy_tor_vpn_off' : 'privacy_tor_socks_off';
+}
+
+/// v1003: o Tor só soma pontos quando está de fato protegendo o tráfego.
+@visibleForTesting
+int pontuacaoDePrivacidade({
+  required bool torProtegendo,
+  required bool nip44,
+  required bool ocultarSaldo,
+}) =>
+    50 + (torProtegendo ? 25 : 0) + (nip44 ? 15 : 0) + (ocultarSaldo ? 10 : 0);
 
 class PrivacySettingsScreen extends StatefulWidget {
   const PrivacySettingsScreen({Key? key}) : super(key: key);
@@ -38,7 +67,17 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
     _sharePaymentReceipts = await storage.getShareReceipts();
     _biometricLock = await storage.getBiometricLock();
     setState(() => _isLoading = false);
+    // v1003: no iPhone a verificação do Orbot VPN roda em segundo plano
+    // desde o boot; quando ela terminar, a tela mostra o resultado.
+    final tor = TorService.instance;
+    unawaited(tor.aguardarVerificacao().then((_) {
+      if (mounted) setState(() => _torActive = tor.isActive);
+    }));
   }
+
+  /// v1003: o tráfego do app está saindo pelo Tor (não só o botão ligado).
+  bool get _torProtegendo =>
+      _torEnabled && _torActive && !TorService.instance.precisaReiniciar;
 
   Future<void> _saveSetting(String key, bool value) async {
     // v659: salvar de verdade no storage (antes era TODO — nada persistia).
@@ -133,11 +172,11 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
   }
 
   Widget _buildPrivacyScore() {
-    // Calculate score based on settings
-    int score = 50; // Base
-    if (_torEnabled) score += 25;
-    if (_nip44Enabled) score += 15;
-    if (_hideBalance) score += 10;
+    final score = pontuacaoDePrivacidade(
+      torProtegendo: _torProtegendo,
+      nip44: _nip44Enabled,
+      ocultarSaldo: _hideBalance,
+    );
     
     Color scoreColor;
     String scoreLabel;
@@ -224,9 +263,13 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  _torEnabled 
-                      ? t('privacy_tor_active')
-                      : t('privacy_enable_tor_hint'),
+                  !_torEnabled
+                      ? t('privacy_enable_tor_hint')
+                      : _torProtegendo
+                          ? t('privacy_tor_active')
+                          : TorService.instance.precisaReiniciar
+                              ? t('privacy_tor_restart_needed')
+                              : t('privacy_tor_not_protecting'),
                   style: const TextStyle(
                     color: Color(0x99FFFFFF),
                     fontSize: 12,
@@ -303,15 +346,16 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                       // v857: estado REAL, não o desejo do usuário. Antes dizia
                       // "IP oculto" só porque o toggle estava ligado, mesmo sem
                       // nenhum proxy instalado (o toggle não fazia nada).
-                      !_torEnabled
-                          ? AppLocalizations.of(context).t('privacy_hides_real_ip')
-                          : (_torActive
-                              ? AppLocalizations.of(context).t('privacy_ip_hidden')
-                              : 'Orbot não detectado — abra o Orbot para o Tor funcionar'),
+                      AppLocalizations.of(context).t(chaveDoEstadoTor(
+                        ligado: _torEnabled,
+                        protegendo: _torProtegendo,
+                        precisaReiniciar: TorService.instance.precisaReiniciar,
+                        modoVpn: TorService.instance.modoVpn,
+                      )),
                       style: TextStyle(
                         color: !_torEnabled
                             ? const Color(0x99FFFFFF)
-                            : (_torActive ? Colors.green : Colors.orange),
+                            : (_torProtegendo ? Colors.green : Colors.orange),
                         fontSize: 13,
                       ),
                     ),
@@ -362,27 +406,35 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                 final ok = await TorService.instance.recheck();
                 if (!mounted) return;
                 setState(() => _torActive = ok);
+                final t = AppLocalizations.of(context).t;
+                final reiniciar = ok && TorService.instance.precisaReiniciar;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
-                    content: Text(ok
-                        ? '✅ Tor ativo — tráfego roteado por 127.0.0.1:${Platform.isIOS ? 39050 : 9050}'
-                        : '⚠️ Orbot não respondeu. Abra o Orbot e ative o modo VPN/SOCKS.'),
-                    backgroundColor: ok ? Colors.green : Colors.orange,
+                    content: Text(reiniciar
+                        ? '⚠️ ${t('privacy_tor_restart_needed')}'
+                        : ok
+                        ? (TorService.instance.modoVpn
+                            ? '✅ Tor ativo — tráfego pelo Orbot (VPN)'
+                            : '✅ Tor ativo — tráfego roteado por 127.0.0.1:9050')
+                        : (TorService.instance.modoVpn
+                            ? '⚠️ O tráfego não está passando pelo Tor. Abra o Orbot e conecte.'
+                            : '⚠️ Orbot não respondeu. Abra o Orbot e ative o modo VPN/SOCKS.')),
+                    backgroundColor: ok && !reiniciar ? Colors.green : Colors.orange,
                   ),
                 );
               },
               child: Row(
                 children: [
                   Icon(
-                    _torActive ? Icons.check_circle : Icons.error_outline,
-                    color: _torActive ? Colors.green : Colors.orange,
+                    _torProtegendo ? Icons.check_circle : Icons.error_outline,
+                    color: _torProtegendo ? Colors.green : Colors.orange,
                     size: 16,
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    _torActive ? 'Tor conectado — verificar de novo' : 'Verificar conexão Tor',
+                    _torProtegendo ? 'Tor conectado — verificar de novo' : 'Verificar conexão Tor',
                     style: TextStyle(
-                      color: _torActive ? Colors.green : Colors.orange,
+                      color: _torProtegendo ? Colors.green : Colors.orange,
                       fontSize: 12,
                       decoration: TextDecoration.underline,
                     ),
@@ -427,8 +479,18 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
-                daemonOk
-                    ? '✅ Orbot detectado. Seu tráfego de relays, API e BRIX passa pelo Tor.'
+                TorService.instance.modoVpn
+                    ? (daemonOk
+                        ? '✅ Tor ativo pelo Orbot (VPN): o tráfego do Bro passa pelo Tor.\n\n'
+                            'Obs.: a carteira Lightning (Breez/Spark) recusa conexões pelo Tor. '
+                            'Para pagar, pause o Orbot e ligue de novo depois.'
+                        : '⚠️ Instale o Orbot (App Store) e conecte. No iPhone o Orbot funciona '
+                            'como VPN: não há porta para configurar.')
+                    : daemonOk
+                    ? '✅ Orbot detectado. Seu tráfego de relays, API e BRIX passa pelo Tor.\n\n'
+                        '${TorService.instance.precisaReiniciar ? '⚠️ Feche e abra o Bro: as conexões que já estavam abertas só passam pelo Tor depois disso.\n\n' : ''}'
+                        'Obs.: se usar o Orbot em modo VPN, deixe o Bro fora da VPN, senão '
+                        'a carteira Lightning não consegue pagar.'
                     : '⚠️ Instale e abra o Orbot (Play Store / App Store) e ative o modo SOCKS5. '
                         'Sem ele o Tor não tem por onde rotear.\n\n'
                         'Obs.: o SDK da carteira Lightning (Breez/Spark) usa conexão própria '

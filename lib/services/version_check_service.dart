@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:bro_app/services/log_utils.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// Serviço de verificação de versão do app
@@ -40,6 +41,15 @@ class VersionCheckService {
   String? _downloadUrl;
   String? _releaseNotes;
   bool _isCritical = false;
+
+
+  static const String _chaveUltimoAviso = 'update_dialog_last_shown_ms';
+  static const Duration intervaloEntreAvisos = Duration(days: 2);
+
+  @visibleForTesting
+  static bool deveMostrarAviso({required int? ultimoAvisoMs, required int agoraMs}) =>
+      ultimoAvisoMs == null ||
+      agoraMs - ultimoAvisoMs >= intervaloEntreAvisos.inMilliseconds;
 
   /// Verificar se há atualização disponível
   /// Retorna true se há uma versão mais recente
@@ -157,8 +167,18 @@ class VersionCheckService {
 
   /// Mostrar dialog de atualização
   /// Se [critical] = true, o dialog não pode ser fechado sem atualizar
-  Future<void> showUpdateDialog(BuildContext context) async {
+  Future<void> showUpdateDialog(BuildContext context, {bool force = false}) async {
     if (!_updateAvailable) return;
+    if (!force && !_isCritical) {
+      final prefs = await SharedPreferences.getInstance();
+      final agora = DateTime.now().millisecondsSinceEpoch;
+      if (!deveMostrarAviso(
+          ultimoAvisoMs: prefs.getInt(_chaveUltimoAviso), agoraMs: agora)) {
+        return;
+      }
+      await prefs.setInt(_chaveUltimoAviso, agora);
+      if (!context.mounted) return;
+    }
     
     await showDialog(
       context: context,

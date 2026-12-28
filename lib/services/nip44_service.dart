@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:pointycastle/export.dart';
 import 'package:convert/convert.dart';
+import 'package:flutter/foundation.dart';
 
 /// Serviço de criptografia NIP-44 (versão 2 - mais segura)
 /// Implementa criptografia XChaCha20-Poly1305 para mensagens diretas
@@ -14,8 +15,42 @@ class Nip44Service {
   /// Versão do protocolo NIP-44
   static const int version = 2;
 
+  /// v983 [B3]: cache da chave de conversa por par (priv, pub).
+  ///
+  /// O auditor apontou: `getSharedSecret` refaz `publicKeyPoint *
+  /// privateKeyParam.d` - multiplicacao de curva em Dart puro - a CADA
+  /// `encrypt`/`decrypt`/`decryptBetween`. O NIP-44 define a chave de
+  /// conversa como estavel por par, entao o resultado pode ser guardado.
+  ///
+  /// Medido no aparelho: a descriptografia de comprovante rodava ~171x/h
+  /// (v982) e o sync decifra os 30078 das ordens a cada ciclo. Cada uma
+  /// pagava uma multiplicacao de curva.
+  static final Map<String, String> _conversationKeyCache = {};
+
+  /// v983 [B3]: quantas multiplicacoes de curva foram feitas (diagnostico).
+  @visibleForTesting
+  static int debugCurveMultiplications = 0;
+
+  @visibleForTesting
+  static void debugResetConversationKeyCache() {
+    _conversationKeyCache.clear();
+    debugCurveMultiplications = 0;
+  }
+
+  /// v983 [N1]: limpa o cache ao sair da conta / trocar de usuario.
+  ///
+  /// O cache guarda a chave de conversa por par (priv, pub). Sem limpar, a
+  /// chave privada do usuario anterior continua indexando o mapa depois do
+  /// logout - e um segundo usuario no mesmo aparelho herdaria entradas que
+  /// nao sao dele.
+  static void clearConversationKeyCache() {
+    if (_conversationKeyCache.isEmpty) return;
+    _conversationKeyCache.clear();
+  }
+
   /// Gerar shared secret usando ECDH (secp256k1)
   Uint8List getSharedSecret(String privateKeyHex, String publicKeyHex) {
+    debugCurveMultiplications++;
     // Converter hex para bytes
     final privateKey = Uint8List.fromList(hex.decode(privateKeyHex));
     final publicKey = Uint8List.fromList(hex.decode('02$publicKeyHex'));
@@ -256,10 +291,19 @@ class Nip44Service {
 
   // ===== HELPERS PARA CRIPTOGRAFIA DE ORDENS =====
 
-  /// Gera o shared secret hex entre dois participantes
+  /// Gera o shared secret hex entre dois participantes.
+  ///
+  /// v983 [B3]: com cache. A chave de conversa do NIP-44 e estavel por par
+  /// (priv, pub) - recalcular a multiplicacao de curva a cada mensagem era
+  /// CPU pura na thread da tela.
   String getSharedSecretHex(String privateKeyHex, String publicKeyHex) {
+    final chave = '$privateKeyHex|$publicKeyHex';
+    final emCache = _conversationKeyCache[chave];
+    if (emCache != null) return emCache;
     final secret = getSharedSecret(privateKeyHex, publicKeyHex);
-    return hex.encode(secret);
+    final hexSecret = hex.encode(secret);
+    _conversationKeyCache[chave] = hexSecret;
+    return hexSecret;
   }
 
   /// Criptografa um campo para si mesmo (auto-criptografia)

@@ -22,6 +22,8 @@ const { bytesToHex } = require('nostr-tools/utils');
 const nip19 = require('nostr-tools/nip19');
 const fs = require('fs');
 const path = require('path');
+const proofArchive = require('./proofArchive');
+const { temComprovanteAberto } = require('./comprovanteAberto');
 
 // v588: Persistent dedup file for 'new_order' broadcasts. In-memory
 // `_seenPushes` is wiped on every deploy and CAN republish 'Nova ordem'
@@ -52,6 +54,13 @@ const BILLCODE_WAKEUP_FILE = process.env.NODE_ENV === 'production'
   ? '/data/billcode_wakeups.json'
   : path.join(__dirname, '..', 'data', 'billcode_wakeups.json');
 
+// FIX 14/dez (#9): store persistido dos lembretes de PAGAMENTO ao provedor.
+// Sobrevive a deploy — sem isso, um restart esquecia quem estava devendo
+// pagamento e o provedor nunca era cobrado.
+const PAYMENT_REMINDER_FILE = process.env.NODE_ENV === 'production'
+  ? '/data/payment_reminders.json'
+  : path.join(__dirname, '..', 'data', 'payment_reminders.json');
+
 // Relays podem ser sobrescritos via env RELAYS (CSV). Fallback = padrão atual.
 // v664: inclui o Apex cord (nosso relay) — antes o watchtower só vigiava
 // damus/nos.lol/primal, então aceites/ordens que caíam SÓ no nosso relay não
@@ -76,6 +85,13 @@ const MIRROR_RELAYS = (process.env.MIRROR_RELAYS
   ? process.env.MIRROR_RELAYS.split(',').map((s) => s.trim()).filter(Boolean)
   : [...RELAYS.filter((r) => r.startsWith('ws://')), 'wss://apexcord.duckdns.org']);
 
+// v1000: relays que recebem o resgate de comprovantes (proofArchive). Só os
+// do PRÓPRIO Bro: o servidor nunca empurra eventos para relay de terceiros.
+const PROOF_RESCUE_RELAYS = (process.env.PROOF_RESCUE_RELAYS || 'wss://apexcord.duckdns.org,wss://bro-relay2.fly.dev')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 // Nostr event kinds for Bro orders
 const KIND_ORDER = 30078;
 const KIND_ACCEPT = 30079;
@@ -97,6 +113,22 @@ const NOTIFICATION_MAP = {
 // v637: validador de pubkey em escopo de módulo (o `isValidPubkey` existente é
 // local ao _handleEvent). Usado pelos métodos de lembrete de billCode.
 const isHexPubkey = (pk) => typeof pk === 'string' && /^[0-9a-f]{64}$/.test(pk);
+
+// FIX 14/dez (D10): parse de `createdAt` tolerante a fuso.
+//
+
+// O servidor roda em UTC e `Date.parse` lê string sem fuso como UTC → 3h de
+// diferença (ordem criada 11:47 virava 08:47). Afetava métricas, ordenação e
+// o corte de 10 dias da lista.
+//
+// Regra: se a string NÃO tem fuso (sem Z e sem ±HH:MM), tratamos como UTC
+// (é o que o app novo envia, com sufixo Z). Se tem fuso, respeitamos.
+const parseCreatedAtMs = (s) => {
+  if (typeof s !== 'string' || !s) return NaN;
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+  const ms = Date.parse(hasTz ? s : s + 'Z');
+  return Number.isFinite(ms) ? ms : NaN;
+};
 
 class NostrWatchtowerService {
   constructor() {
@@ -223,6 +255,29 @@ class NostrWatchtowerService {
       38 * 60 * 60 * 1000,   // +38h
     ];
     this._BILLCODE_WAKEUP_MAX_AGE_MS = 48 * 60 * 60 * 1000; // desiste após 48h
+
+    // FIX 14/dez (#2): retry do push `billcode_ready` ao PROVEDOR.
+    // Antes era fire-and-forget: se o iOS descartasse o push silencioso, o
+
+    // em "Bro encontrado" com o billcode publicado nos relays).
+    // In-memory (não persiste): o retry é curto e o restart já limpa.
+    this._billcodeReadyRetries = new Map(); // orderId → { timers: Timeout[], providerPubkey, shortId, attempt }
+    this._BILLCODE_READY_RETRY_MS = [60_000, 300_000]; // T+1min, T+5min (o 1º push já saiu na hora)
+
+    // FIX 14/dez (#9): lembrete de PAGAMENTO ao provedor. Não existia nada:
+    // se o provedor recebia o billcode e não pagava, ninguém cobrava.
+    // PERSISTIDO em disco (sobrevive a deploy), cronograma crescente.
+    this._paymentReminders = new Map(); // orderId → { orderId, shortId, providerPubkey, billcodeAt, attempts, lastSentAt }
+    this._paymentReminderTimer = null;
+    this._paymentReminderSaveTimer = null;
+    this._PAYMENT_REMINDER_SCAN_MS = 60 * 60 * 1000; // varre a cada 1h
+    this._PAYMENT_REMINDER_OFFSETS_MS = [
+      1 * 60 * 60 * 1000,    // +1h após o billcode
+      3 * 60 * 60 * 1000,    // +3h
+      8 * 60 * 60 * 1000,    // +8h
+      20 * 60 * 60 * 1000,   // +20h
+    ];
+    this._PAYMENT_REMINDER_MAX_AGE_MS = 24 * 60 * 60 * 1000; // desiste após 24h
   }
 
   start() {
@@ -278,14 +333,51 @@ class NostrWatchtowerService {
     // v637: scanner de lembretes VISÍVEIS de billCode (cronograma crescente)
     this._billcodeWakeupTimer = setInterval(() => this._processBillcodeWakeups(), this._BILLCODE_WAKEUP_SCAN_MS);
 
+    // FIX 14/dez (#9): scanner de lembretes de PAGAMENTO ao provedor.
+    this._loadPaymentReminders();
+    this._paymentReminderTimer = setInterval(() => this._processPaymentReminders(), this._PAYMENT_REMINDER_SCAN_MS);
+
     // v646: anunciar o coordinator (kind 30082) para o app descobrir na lista.
     // Sem isso, o Apex cord nunca aparecia (só o PC antigo aparecia porque o
     // anúncio dele propagou numa versão anterior que tinha esse código).
     this._startCoordinatorAnnounce();
+
+    // v1000: comprovante que sumiu dos relays volta (ver proofArchive).
+    // A cada 6 h (cada id presente custa ~90 KB de download); a primeira
+    // passada 10 min depois de subir, com as conexões já assentadas.
+    this._proofRescueBootTimer = setTimeout(() => this._resgatarComprovantes(), 10 * 60 * 1000);
+    this._proofRescueBootTimer.unref?.();
+    this._proofRescueTimer = setInterval(() => this._resgatarComprovantes(), 6 * 60 * 60 * 1000);
+    this._proofRescueTimer.unref?.();
+  }
+
+  /** v1000: reenvia aos relays os comprovantes arquivados que eles perderam. */
+  async _resgatarComprovantes() {
+    if (this._resgatandoComprovantes) return;
+    this._resgatandoComprovantes = true;
+    try {
+      const resumo = await proofArchive.resgatar(PROOF_RESCUE_RELAYS);
+      const total = Object.values(resumo).reduce((a, r) => a + r.reenviados, 0);
+      if (total > 0) {
+        console.log(`🧾 [Watchtower] comprovantes reenviados aos relays: ${JSON.stringify(resumo)}`);
+      }
+    } catch (e) {
+      console.error(`[Watchtower] resgate de comprovantes falhou: ${e.message}`);
+    } finally {
+      this._resgatandoComprovantes = false;
+    }
   }
 
   stop() {
     this._running = false;
+    if (this._proofRescueBootTimer) {
+      clearTimeout(this._proofRescueBootTimer);
+      this._proofRescueBootTimer = null;
+    }
+    if (this._proofRescueTimer) {
+      clearInterval(this._proofRescueTimer);
+      this._proofRescueTimer = null;
+    }
     if (this._backfillTimer) {
       clearInterval(this._backfillTimer);
       this._backfillTimer = null;
@@ -303,6 +395,17 @@ class NostrWatchtowerService {
     if (this._billcodeWakeupTimer) {
       clearInterval(this._billcodeWakeupTimer);
       this._billcodeWakeupTimer = null;
+    }
+
+    // FIX 14/dez (#9): para o scanner de lembretes de pagamento
+    if (this._paymentReminderTimer) {
+      clearInterval(this._paymentReminderTimer);
+      this._paymentReminderTimer = null;
+    }
+    // FIX 14/dez (#2): limpa timers de retry do billcode_ready
+    for (const [orderId, entry] of Array.from(this._billcodeReadyRetries.entries())) {
+      for (const t of entry.timers) { try { clearTimeout(t); } catch (_) { /* ignore */ } }
+      this._billcodeReadyRetries.delete(orderId);
     }
     // v611: cancela todos os retries de billCode relay pendentes
     for (const [, entry] of this._pendingBillcodeRelays) {
@@ -482,6 +585,26 @@ class NostrWatchtowerService {
       const age = now - info.completedAt;
       if (age > this._INVOICE_RETRY_MAX_AGE_MS) { toDelete.push(orderId); continue; }
       if (info.attempts >= this._INVOICE_RETRY_MAX_ATTEMPTS) { toDelete.push(orderId); continue; }
+
+      // FIX 14/dez: guard de estado terminal. Ordem já concluída/cancelada/
+      // liquidada/disputada não precisa de nudge de pagamento — o push vira
+
+      // pendente" por horas).
+      //
+      // Usa o SNAPSHOT (persistido, TTL 30d) e um conjunto ESTREITO.
+      // NÃO usar _terminalOrders: o knowledge pass grava payment_submitted e
+      // awaiting_confirmation nele, que são justamente os estados em que o
+      // retry DEVE continuar (issue #6, leandrogehlen).
+      //
+      // Fail-open: sem snapshot, mantém o comportamento antigo.
+      const snap = this._orderSnapshots.get(orderId);
+      if (snap && snap.lastStatus &&
+          ['completed', 'liquidated', 'cancelled', 'disputed'].includes(snap.lastStatus)) {
+        toDelete.push(orderId);
+        console.log(`🧹 [Watchtower] invoice retry fantasma removido ${info.shortId} (lastStatus=${snap.lastStatus})`);
+        continue;
+      }
+
       if (age < this._INVOICE_RETRY_FIRST_DELAY_MS) continue;
       if (info.lastAttemptAt && now - info.lastAttemptAt < this._INVOICE_RETRY_INTERVAL_MS - 60_000) continue;
 
@@ -506,6 +629,205 @@ class NostrWatchtowerService {
       }
     }
     for (const id of toDelete) this._pendingInvoicePayments.delete(id);
+  }
+
+  // ── FIX 14/dez (#2): retry do push `billcode_ready` ao provedor ──────────
+  /**
+   * Agenda reenvios do push `billcode_ready`. O primeiro já saiu no handler
+   * do `bro_billcode_encrypted`; aqui ficam os retries.
+   *
+   * Motivo: o push silencioso do iOS é "best effort". Se for descartado, o
+   * provedor nunca sabe que o código chegou e a ordem trava em "Bro
+
+   *
+   * Cancelado por `_cancelBillcodeReadyRetries` ao observar bro_complete ou
+   * status terminal — o provedor já agiu.
+   */
+  _scheduleBillcodeReadyRetries(orderId, providerPubkey, shortId) {
+    if (!this._running) return;
+    if (!isHexPubkey(providerPubkey)) return;
+    // Já agendado para esta ordem? Não duplica (republish do billcode).
+    if (this._billcodeReadyRetries.has(orderId)) return;
+
+    const entry = { timers: [], providerPubkey, shortId, attempt: 0 };
+    this._billcodeReadyRetries.set(orderId, entry);
+
+    for (const delay of this._BILLCODE_READY_RETRY_MS) {
+      const timer = setTimeout(async () => {
+        // Ordem já progrediu? Cancela tudo.
+        const snap = this._orderSnapshots.get(orderId);
+        if (snap && snap.lastStatus &&
+            ['payment_submitted', 'awaiting_confirmation', 'completed',
+             'liquidated', 'cancelled', 'disputed'].includes(snap.lastStatus)) {
+          this._cancelBillcodeReadyRetries(orderId, `lastStatus=${snap.lastStatus}`);
+          return;
+        }
+        entry.attempt += 1;
+        try {
+          const ok = await this._sendPush(providerPubkey, {
+            type: 'order_update',
+            subtype: `billcode_ready_retry_${entry.attempt}`,
+            order_id: orderId,
+          }, {
+            title: '⚡ Bro: código da conta chegou!',
+            body: `Ordem ${shortId}: abra o app para ver o código e pagar.`,
+          }, { bypassDedup: true });
+          console.log(`🔁 [Watchtower] billcode_ready retry ${shortId} attempt=${entry.attempt} ok=${ok}`);
+        } catch (e) {
+          console.error(`❌ [Watchtower] billcode_ready retry erro ${shortId}: ${e.message}`);
+        }
+        // Último retry? Limpa a entrada.
+        if (entry.attempt >= this._BILLCODE_READY_RETRY_MS.length) {
+          this._billcodeReadyRetries.delete(orderId);
+        }
+      }, delay);
+      timer.unref?.();
+      entry.timers.push(timer);
+    }
+    console.log(`⏱️ [Watchtower] billcode_ready retries agendados ${shortId} (${this._BILLCODE_READY_RETRY_MS.length}x)`);
+  }
+
+  _cancelBillcodeReadyRetries(orderId, reason) {
+    const entry = this._billcodeReadyRetries.get(orderId);
+    if (!entry) return;
+    for (const t of entry.timers) { try { clearTimeout(t); } catch (_) { /* ignore */ } }
+    this._billcodeReadyRetries.delete(orderId);
+    console.log(`✅ [Watchtower] billcode_ready retries cancelados ${entry.shortId} (${reason})`);
+  }
+
+  // ── FIX 14/dez (#9): lembrete de PAGAMENTO ao provedor ───────────────────
+  /**
+   * Registra a ordem para lembretes de pagamento. Chamado quando o billcode
+   * é publicado — a partir daí o provedor tem o código e deve pagar.
+   *
+   * Antes não existia nada: se o provedor recebesse o código e não pagasse,
+   * ninguém cobrava e a ordem ficava parada indefinidamente.
+   */
+  _registerPaymentReminder(orderId, providerPubkey, shortId) {
+    if (!isHexPubkey(providerPubkey)) return;
+    if (this._paymentReminders.has(orderId)) return;
+    this._paymentReminders.set(orderId, {
+      orderId,
+      shortId,
+      providerPubkey,
+      billcodeAt: Date.now(),
+      attempts: 0,
+      lastSentAt: 0,
+    });
+    this._persistPaymentReminders();
+    console.log(`💳 [Watchtower] lembrete de pagamento registrado ${shortId} → ${providerPubkey.substring(0, 8)}`);
+  }
+
+  _cancelPaymentReminder(orderId, reason) {
+    if (this._paymentReminders.delete(orderId)) {
+      this._persistPaymentReminders();
+      console.log(`✅ [Watchtower] lembrete de pagamento encerrado ${orderId.substring(0, 8)} (${reason})`);
+    }
+  }
+
+  /**
+   * Scanner periódico (1h) dos lembretes de pagamento. Para cada ordem cujo
+   * próximo offset venceu, envia UM push visível ao provedor.
+   *
+   * Guard de estado terminal: usa `_orderSnapshots.lastStatus` com conjunto
+   * ESTREITO (mesmo padrão do invoice retry). NÃO usa `_terminalOrders` —
+   * está poluído com payment_submitted/awaiting_confirmation.
+   */
+  async _processPaymentReminders() {
+    if (!this._running) return;
+    if (this._paymentReminders.size === 0) return;
+    const now = Date.now();
+    const toDelete = [];
+    let changed = false;
+
+    for (const [orderId, info] of this._paymentReminders) {
+      const age = now - info.billcodeAt;
+      if (age > this._PAYMENT_REMINDER_MAX_AGE_MS) { toDelete.push(orderId); continue; }
+      if (info.attempts >= this._PAYMENT_REMINDER_OFFSETS_MS.length) { toDelete.push(orderId); continue; }
+
+      // Guard: ordem já progrediu → não cobra pagamento.
+      const snap = this._orderSnapshots.get(orderId);
+      if (snap && snap.lastStatus &&
+          ['payment_submitted', 'awaiting_confirmation', 'completed',
+           'liquidated', 'cancelled', 'disputed'].includes(snap.lastStatus)) {
+        toDelete.push(orderId);
+        console.log(`🧹 [Watchtower] lembrete de pagamento fantasma removido ${info.shortId} (lastStatus=${snap.lastStatus})`);
+        continue;
+      }
+
+      const dueOffset = this._PAYMENT_REMINDER_OFFSETS_MS[info.attempts];
+      if (age < dueOffset) continue;
+
+      try {
+        const ok = await this._sendPush(info.providerPubkey, {
+          type: 'order_update',
+          subtype: `payment_reminder_${info.attempts + 1}`,
+          order_id: orderId,
+          source: 'watchtower_payment_reminder',
+        }, {
+          title: '💳 Pagamento pendente',
+          body: `Ordem ${info.shortId}: o código chegou. Abra o app para pagar.`,
+        }, { bypassDedup: true });
+        info.attempts += 1;
+        info.lastSentAt = now;
+        changed = true;
+        console.log(`💳 [Watchtower] lembrete de pagamento ${info.shortId} attempt=${info.attempts} ok=${ok}`);
+      } catch (err) {
+        console.error(`❌ [Watchtower] lembrete de pagamento erro ${info.shortId}: ${err.message}`);
+      }
+    }
+
+    for (const id of toDelete) { this._paymentReminders.delete(id); changed = true; }
+    if (changed) this._persistPaymentReminders();
+  }
+
+  _persistPaymentReminders() {
+    if (this._paymentReminderSaveTimer) clearTimeout(this._paymentReminderSaveTimer);
+    this._paymentReminderSaveTimer = setTimeout(() => {
+      try {
+        const dir = path.dirname(PAYMENT_REMINDER_FILE);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const now = Date.now();
+        const out = {};
+        for (const [k, v] of this._paymentReminders) {
+          if (now - v.billcodeAt > this._PAYMENT_REMINDER_MAX_AGE_MS) continue;
+          out[k] = v;
+        }
+        fs.writeFileSync(PAYMENT_REMINDER_FILE, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 });
+      } catch (e) {
+        console.error(`[Watchtower] falha ao persistir payment reminders: ${e.message}`);
+      }
+    }, 5000);
+    this._paymentReminderSaveTimer.unref?.();
+  }
+
+  _loadPaymentReminders() {
+    try {
+      if (!fs.existsSync(PAYMENT_REMINDER_FILE)) return;
+      const raw = fs.readFileSync(PAYMENT_REMINDER_FILE, 'utf8');
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object') return;
+      const now = Date.now();
+      let loaded = 0;
+      for (const [orderId, info] of Object.entries(data)) {
+        if (!info || typeof info !== 'object') continue;
+        if (typeof info.billcodeAt !== 'number') continue;
+        if (now - info.billcodeAt > this._PAYMENT_REMINDER_MAX_AGE_MS) continue;
+        if (!isHexPubkey(info.providerPubkey)) continue;
+        this._paymentReminders.set(orderId, {
+          orderId,
+          shortId: typeof info.shortId === 'string' ? info.shortId : orderId.substring(0, 8),
+          providerPubkey: info.providerPubkey,
+          billcodeAt: info.billcodeAt,
+          attempts: typeof info.attempts === 'number' ? info.attempts : 0,
+          lastSentAt: typeof info.lastSentAt === 'number' ? info.lastSentAt : 0,
+        });
+        loaded++;
+      }
+      if (loaded > 0) console.log(`💳 [Watchtower] ${loaded} lembrete(s) de pagamento carregado(s)`);
+    } catch (e) {
+      console.log(`[Watchtower] nao foi possivel carregar payment reminders: ${e.message}`);
+    }
   }
 
   _scheduleReconnect(relayUrl) {
@@ -563,6 +885,14 @@ class NostrWatchtowerService {
    */
   _mirrorEvent(sourceRelayUrl, event) {
     if (MIRROR_RELAYS.length === 0) return;
+    // v1004: comprovante aberto (builds antigos) nunca vai para os relays do
+    // Bro pelo servidor — só cifrado. Sem isso, o que apagamos do apexcord
+    // voltava na próxima leitura do primal (o boot relê 7 dias).
+    if (temComprovanteAberto(event)) {
+      this._stats.mirrorComprovanteAbertoPulado =
+        (this._stats.mirrorComprovanteAbertoPulado || 0) + 1;
+      return;
+    }
     const frame = JSON.stringify(['EVENT', event]);
     for (const target of MIRROR_RELAYS) {
       if (target === sourceRelayUrl) continue; // já veio de lá
@@ -601,10 +931,19 @@ class NostrWatchtowerService {
       // first-wins contra hijack tardio de routing.
       if (!this._orderUsers.has(orderId)) {
         this._orderUsers.set(orderId, sender);
+        this._scheduleStateSave();
       }
       this._cacheOrderMeta(orderId, content);
       // vR5: registra snapshot para o endpoint de listagem.
-      this._recordOrderSnapshot(orderId, content, event.created_at);
+      // FIX 14/dez (DIV-3): propagar status terminal do bro_order. Antes o
+      // kind 30078 com status=completed NÃO atualizava lastStatus (ficava
+      // 'pending' para sempre), e o guard do invoice retry não limpava a fila
+      // quando o bro_order era a única evidência de conclusão.
+      const st = typeof content.status === 'string' ? content.status : null;
+      const terminalFromOrder = st && ['completed', 'liquidated', 'cancelled', 'disputed'].includes(st)
+        ? st
+        : null;
+      this._recordOrderSnapshot(orderId, content, event.created_at, null, terminalFromOrder);
       return;
     }
 
@@ -731,6 +1070,14 @@ class NostrWatchtowerService {
     // v761: KNOWLEDGE PASS — registra conhecimento (aceites → autoridade do
     // canônico, usuários, provedores, meta) ANTES dos gates de idade/EOSE/boot.
     this._recordKnowledge(event);
+
+    // v1000: guarda o comprovante assinado (antes dos gates de idade: o
+    // catch-up também entra). Só de quem aceitou a ordem — sem isso qualquer
+    // chave encheria o arquivo. O resgate reenvia aos relays que o perderem.
+    if (event.kind === KIND_COMPLETE) {
+      proofArchive.arquivar(event, (orderId, pubkey) =>
+        (this._orderAccepts.get(orderId) || []).some((a) => a.pubkey === pubkey));
+    }
 
     // Skip events older than 5 minutes (catch-up from subscription, already delivered)
     const eventAge = Math.floor(Date.now() / 1000) - (event.created_at || 0);
@@ -898,10 +1245,20 @@ class NostrWatchtowerService {
           // v687: disputa via kind 1. Quem ABRIU é o assinante (verificado por
           // verifyEvent) — content.openedBy pode mentir, então derivamos:
           // assinante == providerId → 'provider', senão → 'user'.
-          const providerIdD = content.provider_id || content.providerId || this._orderProviders.get(orderId);
+          // v1010 (D2): as partes vêm de fonte autenticada (dono no 30078 e
+          // aceite canônico), não do conteúdo. Aviso de quem não é parte é
+          // ignorado quando as duas partes são conhecidas.
+          const providerIdD = this.getProviderForOrder(orderId)
+            || (isValidPubkey(content.provider_id) ? content.provider_id : null)
+            || (isValidPubkey(content.providerId) ? content.providerId : null);
           const cachedUserD = this._orderUsers.get(orderId);
           const userPkD = (isValidPubkey(cachedUserD) ? cachedUserD : null)
             || (isValidPubkey(content.userPubkey) && content.userPubkey !== senderPubkey ? content.userPubkey : null);
+          if (isValidPubkey(userPkD) && isValidPubkey(providerIdD) &&
+              senderPubkey !== userPkD && senderPubkey !== providerIdD) {
+            console.log(`🛡️ [Watchtower] v1010: aviso de disputa ${shortId} ignorado — ${senderPubkey.substring(0, 8)} não é parte`);
+            break;
+          }
           const openedByD = (providerIdD && senderPubkey === providerIdD) ? 'provider' : 'user';
           this._recordDisputeOpener(orderId, { openedBy: openedByD }, userPkD, providerIdD);
           this._cacheOrderMeta(orderId, content);
@@ -935,6 +1292,14 @@ class NostrWatchtowerService {
           const providerId = content.providerId;
 
           if (!status) break;
+
+          // v1010 (D2): aviso de disputa de quem não é parte (com as duas
+          // partes conhecidas) não abre disputa nem notifica ninguém.
+          if (status === 'disputed' && isValidPubkey(userPubkey) && isValidPubkey(providerId) &&
+              senderPubkey !== userPubkey && senderPubkey !== providerId) {
+            console.log(`🛡️ [Watchtower] v1010: disputed ${shortId} ignorado — ${senderPubkey.substring(0, 8)} não é parte`);
+            break;
+          }
 
           // v666: cache de valores p/ notificações enriquecidas
           this._cacheOrderMeta(orderId, content);
@@ -1024,6 +1389,14 @@ class NostrWatchtowerService {
             }
           }
 
+          // FIX 14/dez (#2 e #9): ordem progrediu → cancela retries do
+          // billcode_ready e o lembrete de pagamento. O provedor já agiu.
+          if (['payment_submitted', 'awaiting_confirmation', 'completed',
+               'liquidated', 'cancelled', 'disputed'].includes(status)) {
+            this._cancelBillcodeReadyRetries(orderId, `status=${status}`);
+            this._cancelPaymentReminder(orderId, `status=${status}`);
+          }
+
           // v688: marca estado terminal — republicações futuras não re-empurram
           if (status === 'completed' || status === 'liquidated' || status === 'cancelled') {
             this._terminalOrders.set(orderId, Date.now());
@@ -1089,6 +1462,11 @@ class NostrWatchtowerService {
           // roteado — ex. fluxo alternativo). Perdedores ficam sabendo.
           await this._notifyRaceLosers(orderId, senderPubkey);
 
+          // FIX 14/dez (#2 e #9): o provedor subiu comprovante → ele JÁ pagou.
+          // Cancela retries do billcode_ready e o lembrete de pagamento.
+          this._cancelBillcodeReadyRetries(orderId, 'bro_complete recebido');
+          this._cancelPaymentReminder(orderId, 'bro_complete recebido');
+
           // v584: rastreia ordem pra eventual retry caso cliente nunca confirme.
           // Só se o provedor incluiu providerInvoice (sem invoice não há nada a pagar).
           const hasInvoice = typeof content.providerInvoice === 'string' && content.providerInvoice.length > 50;
@@ -1124,6 +1502,12 @@ class NostrWatchtowerService {
           // v742: avisa o PROVEDOR (#p) que o código chegou. Antes ele só
           // descobria no próximo sync do app dele — caso real 71944633
           // (07/11): código nos relays em ~2min, iPhone só viu 11min depois.
+          //
+          // FIX 14/dez (#2): RETRY com backoff. Antes era fire-and-forget: se
+          // o iOS descartasse o push silencioso ("best effort"), o provedor
+          // nunca sabia que o código chegou e a ordem travava em "Bro
+
+          // observar bro_complete ou status terminal.
           try {
             const pTagReady = (event.tags || []).find(t => Array.isArray(t) && t[0] === 'p');
             const providerPk = pTagReady && typeof pTagReady[1] === 'string' ? pTagReady[1] : null;
@@ -1136,6 +1520,11 @@ class NostrWatchtowerService {
                 title: '⚡ Bro: código da conta chegou!',
                 body: `Ordem ${orderId.substring(0, 8)}: abra o app para ver o código e pagar.`,
               });
+              // FIX 14/dez (#2): agenda retries. O primeiro já saiu acima.
+              this._scheduleBillcodeReadyRetries(orderId, providerPk, shortId);
+              // FIX 14/dez (#9): registra lembrete de pagamento — a partir
+              // daqui o provedor tem o código e deve pagar.
+              this._registerPaymentReminder(orderId, providerPk, shortId);
               // R5c: primeiro billcode entregue fecha a corrida — perdedores
               // ficam sabendo na hora (não quando o Pix do vencedor cai).
               await this._notifyRaceLosers(orderId, providerPk);
@@ -1188,6 +1577,15 @@ class NostrWatchtowerService {
               title: '✅ Cobrança de mediação paga',
               body: `${String(content.paidBy || '?').substring(0, 8)}… quitou ${content.amountSats} sats da ordem ${String(content.orderId || orderId).substring(0, 8)}.`,
             });
+          }
+          break;
+        }
+
+        case 'bro_dispute_resolution': {
+          // Só a decisão assinada pela admin avisa as partes.
+          const adminPkR = (process.env.ADMIN_PUBKEY || '').toLowerCase();
+          if (isValidPubkey(adminPkR) && senderPubkey === adminPkR) {
+            await this._notifyDisputeResolution(orderId, shortId, content, senderPubkey);
           }
           break;
         }
@@ -1272,6 +1670,54 @@ class NostrWatchtowerService {
   }
 
   /**
+   * Avisa comprador e provedor da decisão da disputa. O kind 1 e a auditoria
+   * 30080 chegam juntos: dedup por ordem+decisão.
+   */
+  async _notifyDisputeResolution(orderId, shortId, content, adminPk) {
+    const resolution = content.resolution;
+    if (resolution !== 'resolved_user' && resolution !== 'resolved_provider') return;
+    const pushKey = `${orderId}:resolution:${resolution}`;
+    if (this._seenPushes.has(pushKey)) return;
+    this._seenPushes.add(pushKey);
+    this._scheduleStateSave();
+
+    const cachedUser = this._orderUsers.get(orderId);
+    const cachedProvider = this._orderProviders.get(orderId);
+    const userPk = isHexPubkey(content.userPubkey) ? content.userPubkey
+      : (isHexPubkey(cachedUser) ? cachedUser : null);
+    const providerPk = isHexPubkey(content.providerId) ? content.providerId
+      : (isHexPubkey(cachedProvider) ? cachedProvider : null);
+
+    let textoUser;
+    let textoProvider;
+    if (resolution === 'resolved_user' && content.semCulpado === true) {
+      textoUser = 'Ordem cancelada, sem culpados';
+      textoProvider = 'Ordem cancelada, sem culpados';
+    } else if (resolution === 'resolved_user') {
+      textoUser = 'Decisão a seu favor: ordem cancelada';
+      textoProvider = 'Decisão a favor do usuário: ordem cancelada';
+    } else {
+      textoUser = 'Decisão a favor do provedor: ordem concluída';
+      textoProvider = 'Decisão a seu favor: o pagamento será liberado';
+    }
+
+    const suffix = this._orderInfoSuffix(orderId, shortId);
+    const subtype = resolution === 'resolved_user' ? 'cancelled' : 'completed';
+    const alvos = [[userPk, textoUser], [providerPk, textoProvider]];
+    for (const [alvo, texto] of alvos) {
+      if (!alvo || alvo === adminPk) continue;
+      await this._sendPush(alvo, {
+        type: 'order_update',
+        sender_pubkey: adminPk,
+        subtype,
+        order_id: orderId,
+        source: 'watchtower_resolution',
+      }, { title: '⚖️ Disputa resolvida', body: `${texto} — ${suffix}` });
+    }
+    console.log(`⚖️ [Watchtower] Resolução ${shortId} (${resolution}${content.semCulpado === true ? ', sem culpado' : ''}) → push p/ ${alvos.filter(([a]) => a && a !== adminPk).length} parte(s)`);
+  }
+
+  /**
    * R5c: corrida encerrada — avisa cada aceitador NÃO-canônico que ele
    * perdeu (caso f9ea1899: perdedor só descobriu quando o Pix do vencedor
    * caiu no banco dele). Chamado quando o canônico fecha a corrida:
@@ -1328,6 +1774,13 @@ class NostrWatchtowerService {
       accepter_pubkey: accepterPubkey,
       source: 'watchtower',
     }, null);  // null = silent / data-only / wakes background isolate
+  }
+
+  /**
+   * Retorna o comprador registrado a partir de eventos Nostr verificados.
+   */
+  getBuyerForOrder(orderId) {
+    return this._orderUsers.get(orderId) || null;
   }
 
   /**
@@ -1695,6 +2148,20 @@ class NostrWatchtowerService {
   }
 
   /**
+   * vSEC: is [pubkey] a party (creator or provider) of [orderId]?
+   * Used by /push/notify to authorize order-scoped notifications.
+   * Fail-open only when this watchtower has never seen the order (cold cache).
+
+   */
+  isOrderParty(orderId, pubkey) {
+    if (!orderId || !pubkey) return false;
+    const creator = this._orderUsers.get(orderId);
+    const provider = this._orderProviders.get(orderId);
+    if (!creator && !provider) return true;
+    return pubkey === creator || pubkey === provider;
+  }
+
+  /**
    * v612: Lookup an order's creator pubkey by full orderId or short prefix.
    * Used by the admin /push/admin-wake-order endpoint to wake a stuck user
    * without requiring the operator to know the full pubkey.
@@ -1864,7 +2331,7 @@ class NostrWatchtowerService {
     // orderId broadcasts at most once. So this gate only needs to block truly
     // ancient republishes (days old). 24h is a generous, safe bound.
     if (content && typeof content.createdAt === 'string') {
-      const createdAtMs = Date.parse(content.createdAt);
+      const createdAtMs = parseCreatedAtMs(content.createdAt);
       if (!Number.isNaN(createdAtMs) && Date.now() - createdAtMs > 24 * 60 * 60 * 1000) {
         console.log(`🛑 [Watchtower] Skipping broadcast for ${orderId.substring(0, 8)} — content.createdAt is ${Math.round((Date.now() - createdAtMs) / 1000)}s old (ancient)`);
         return;
@@ -2151,6 +2618,15 @@ class NostrWatchtowerService {
         const valid = list.filter(a => a && typeof a.pubkey === 'string' && typeof a.acceptedAt === 'number' && now - a.acceptedAt * 1000 <= 7 * 24 * 60 * 60 * 1000);
         if (valid.length > 0) { this._orderAccepts.set(orderId, valid); accepts += valid.length; }
       }
+      // v1008: compradores por ordem (PR12: /billcode-fallback valida os dois
+      // participantes contra o watchtower; sem persistir, um deploy zerava o
+      // cache e o fallback recusava até o catch-up de boot reprocessar).
+      let users = 0;
+      for (const [orderId, pubkey] of Object.entries(data.orderUsers || {})) {
+        if (!isHexPubkey(pubkey)) continue;
+        this._orderUsers.set(orderId, pubkey);
+        users++;
+      }
       // vR5: snapshot de ordens (validação: objeto, timestamp numérico, TTL 30d)
       for (const [orderId, s] of Object.entries(data.orderSnapshots || {})) {
         if (!s || typeof s !== 'object') continue;
@@ -2159,7 +2635,7 @@ class NostrWatchtowerService {
         this._orderSnapshots.set(orderId, s);
         snaps++;
       }
-      console.log(`🗼 [Watchtower] Estado carregado: ${pushes} dedups, ${metas} metas, ${openers} disputas, ${terms} terminais, ${accepts} aceites, ${snaps} snapshots`);
+      console.log(`🗼 [Watchtower] Estado carregado: ${pushes} dedups, ${metas} metas, ${openers} disputas, ${terms} terminais, ${accepts} aceites, ${snaps} snapshots, ${users} compradores`);
     } catch (e) {
       console.log(`[Watchtower] Could not load state: ${e.message}`);
     }
@@ -2195,6 +2671,9 @@ class NostrWatchtowerService {
         // v758: aceites por ordem (autoridade do canônico)
         const orderAccepts = { ...(merged.orderAccepts || {}) };
         for (const [k, v] of this._orderAccepts) orderAccepts[k] = v;
+        // v1008: compradores por ordem (PR12)
+        const orderUsers = { ...(merged.orderUsers || {}) };
+        for (const [k, v] of this._orderUsers) orderUsers[k] = v;
         // v784: R5 esqueceu de construir essa local — ReferenceError pegava no
         // catch e NADA mais persistia (dedup, canônico, terminais). Breaker.
         const orderSnapshots = { ...(merged.orderSnapshots || {}) };
@@ -2206,6 +2685,7 @@ class NostrWatchtowerService {
           terminalOrders: Object.fromEntries(Object.entries(terminalOrders).slice(-4000)),
           orderAccepts: Object.fromEntries(Object.entries(orderAccepts).slice(-2000)),
           orderSnapshots: Object.fromEntries(Object.entries(orderSnapshots).slice(-3000)),
+          orderUsers: Object.fromEntries(Object.entries(orderUsers).slice(-4000)),
         };
         fs.writeFileSync(WATCHTOWER_STATE_FILE, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 });
       } catch (e) {
@@ -2301,8 +2781,9 @@ class NostrWatchtowerService {
           if (Number.isFinite(n)) snap.amountSats = Math.round(n * 1e8);
         }
         // bro_order pode vir com createdAt para backfill.
+        // FIX 14/dez (D10): parse tolerante a fuso (string sem fuso = UTC).
         if (typeof content.createdAt === 'string') {
-          const t = Math.floor(Date.parse(content.createdAt) / 1000);
+          const t = Math.floor(parseCreatedAtMs(content.createdAt) / 1000);
           if (Number.isFinite(t) && t < snap.createdAt) snap.createdAt = t;
         }
       }
@@ -2315,8 +2796,23 @@ class NostrWatchtowerService {
       }
 
       // Terminal status.
+      // FIX 14/dez (DIV-4): status terminal NÃO pode regredir. Um republish
+      // atrasado de payment_submitted/awaiting_confirmation chegando depois de
+      // completed revertia lastStatus e o guard do invoice retry parava de
+      // funcionar (o push fantasma voltava).
+      //
+      // Regra alinhada com test/race/d1d_terminal_status_never_regresses_test.dart:
+      //   - completed e liquidated são FINAIS ABSOLUTOS (nenhum sobrescreve o outro)
+      //   - cancelled pode evoluir para disputed (única exceção do app)
       if (terminalStatus) {
-        snap.lastStatus = terminalStatus;
+        const FINAL_ABSOLUTE = ['completed', 'liquidated'];
+        if (FINAL_ABSOLUTE.includes(snap.lastStatus)) {
+          // já é final absoluto — ignora qualquer transição
+        } else if (snap.lastStatus === 'cancelled') {
+          if (terminalStatus === 'disputed') snap.lastStatus = 'disputed';
+        } else {
+          snap.lastStatus = terminalStatus;
+        }
       }
 
       this._orderSnapshots.set(orderId, snap);
@@ -2378,6 +2874,13 @@ class NostrWatchtowerService {
         createdAt: snap.createdAt,
         status: snap.lastStatus,
         acceptedAt: snap.firstAcceptedAt,
+        // FIX 14/dez (DIV-2): o app precisa saber QUEM criou a ordem para
+        // descartar ordens próprias. Sem isto o snapshot vinha com
+        // userPubkey='' e o guard `order.userPubkey == providerPubkey` do app
+        // nunca disparava — a compradora via a própria ordem como se fosse
+        // do provedor, o providerId era carimbado com a npub dela e o
+
+        userPubkey: this._orderUsers.get(orderId) || null,
       };
       if (providerPubkey) {
         row.raceWon = raceWon;

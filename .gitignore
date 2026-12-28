@@ -83,6 +83,20 @@ local.properties
 .env
 .env.*
 env.json
+env.test.json
+
+# Chaves do ambiente de teste local (nunca commitar)
+backend/_test_admin_key.json
+backend/_sim_provider_key.json
+
+# Ferramentas do ambiente de teste local (simuladores, nao vao para producao)
+backend/_sim_*.js
+backend/_nip44_bro.js
+backend/_gen_invoice.js
+backend/_republish_complete.js
+backend/_tmp_invoice.txt
+backend/_tmp_wallet/
+backend/_tmp_wallet_key.json
 
 # Firebase / Google service configs (segredos de projeto - NUNCA commitar)
 android/app/google-services.json
@@ -155,3 +169,11 @@ docs/internal/GUIA_OPERACAO_AGENTES.md
 
 # prompts/handoff de agentes = comunicacao interna - so local
 docs/internal/PROMPT_INTEGRADOR.md
+
+# Feedback anonymizer: raw messages and local work state must never be tracked
+feedback_inbox/
+feedback_work/
+*.eml
+*.db
+*.sqlite
+*.sqlite3
