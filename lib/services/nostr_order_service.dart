@@ -4507,6 +4507,13 @@ Future<({List<List<Map<String, dynamic>>> lists, bool eoseAll})>
     return relayOrders;
   }
 
+  /// Só o snapshot HTTP das ordens disponíveis, sem relay. Vazio = API sem
+  /// ordens OU fora do ar: o chamador nunca pode ler vazio como "acabou".
+  Future<List<Order>> fetchAvailableSnapshot() async {
+    await _loadBlockedOrders();
+    return _buildPendingOrdersFromSnapshot(await _fetchAvailableOrdersFromApi());
+  }
+
   /// R5b: monta List<Order> do snapshot HTTP (render imediato). Aplica
   /// blocklist e filtro de expiração 7 dias; status vem do próprio snapshot.
   List<Order> _buildPendingOrdersFromSnapshot(List<Map<String, dynamic>> snapshot) {

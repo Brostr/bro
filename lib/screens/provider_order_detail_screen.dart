@@ -230,12 +230,47 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
     } catch (_) {}
   }
 
+  // Quem chega pelo aviso não passou pela lista, que é quem carregava o tier.
+  Future<void>? _collateralReady;
+
+  Future<void> _ensureCollateralReady() async {
+    if (AppConfig.providerTestMode) return;
+    final collateral = context.read<CollateralProvider>();
+    if (collateral.localCollateral != null && collateral.walletBalanceSats > 0) return;
+    final breez = context.read<BreezProvider>();
+    final committedSats = context.read<OrderProvider>().committedSats;
+    try {
+      // Tier na hora; o saldo entra quando a carteira terminar de abrir.
+      await collateral.initialize(widget.providerId, committedSats: committedSats);
+      if ((collateral.localCollateral?.requiredSats ?? 0) == 0) return;
+      final waited = Stopwatch()..start();
+      while (!breez.isInitialized && waited.elapsed < const Duration(seconds: 10)) {
+        await Future.delayed(const Duration(milliseconds: 200));
+        if (!mounted) return;
+      }
+      final info = await breez.getBalance();
+      final balance = int.tryParse(info['balance']?.toString() ?? '');
+      if (balance == null || !mounted) return; // falha de leitura não é saldo zero
+      await collateral.initialize(
+        widget.providerId,
+        walletBalance: balance,
+        committedSats: committedSats,
+      );
+    } catch (e) {
+      broLog('⚠️ [ACCEPT] tier não carregou na tela de detalhe: $e');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     // Aguardar o frame completo antes de acessar o Provider
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      _collateralReady = _ensureCollateralReady();
+      // Mostrar a ordem já; o sync completo (até 8s) confere por trás.
+      await _loadOrderDetails();
       await _loadOrderDetails(forceSync: true);
+      if (!mounted) return;
       _startStatusPolling();
       _fetchResolutionIfNeeded();
       _fetchProviderMediatorMessages();
@@ -648,10 +683,14 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
       }
       
       broLog('🔵 [LOAD] Chamando getOrder(${widget.orderId.substring(0, 8)})...');
-      final order = await orderProvider.getOrder(widget.orderId);
+      final order = await orderProvider.getOrderForProvider(widget.orderId);
       
       broLog('🔍 _loadOrderDetails: ordem carregada = ${order != null ? "OK (status=${order['status']})" : "NULL"}');
       broLog('🔍 _loadOrderDetails: billCode = ${order?['billCode'] != null && (order!['billCode'] as String).isNotEmpty ? "present (${(order['billCode'] as String).length} chars)" : "EMPTY"}');
+
+      // Sync que termina no meio do aceite não mexe na tela: o próprio aceite
+      // recarrega os detalhes depois do gate da corrida.
+      if (forceSync && _isAccepting) return;
 
       if (mounted) {
         setState(() {
@@ -813,6 +852,13 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
       }
     }
 
+    if (_collateralReady != null) {
+      setState(() => _isAccepting = true);
+      await _collateralReady;
+      if (!mounted) return;
+      setState(() => _isAccepting = false);
+    }
+
     // Em modo teste, pular verificação de garantia
     if (!AppConfig.providerTestMode) {
       final collateralProvider = context.read<CollateralProvider>();
@@ -947,7 +993,7 @@ class _ProviderOrderDetailScreenState extends State<ProviderOrderDetailScreen> {
     for (int attempt = 1; attempt <= 2; attempt++) {
       broLog('🔵 [ACCEPT] Tentativa $attempt/2...');
       success = await orderProvider.acceptOrderAsProvider(widget.orderId);
-      if (success) break;
+      if (success || orderProvider.lastAcceptWasRaceLost) break; // perdeu: repetir não muda
       if (attempt < 2) {
         broLog('⚠️ [ACCEPT] Tentativa $attempt falhou, retentando em 2s...');
         await Future.delayed(const Duration(seconds: 2));
