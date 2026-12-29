@@ -885,6 +885,32 @@ class OrderProvider with ChangeNotifier {
     if (i != -1) _completarComOHistorico(i, provOrder);
   }
 
+  // v697: ordens que o último sync descobriu já aceitas via relay. O snapshot
+  // pode ainda não saber; sem isto elas piscariam na lista a cada ciclo.
+  Set<String> _acceptedElsewhereIds = {};
+
+  /// Publica o snapshot HTTP na lista de Disponíveis sem esperar os relays.
+  /// Só ADICIONA: quem remove é o sync completo, que roda logo atrás.
+  Future<void> publishAvailableSnapshot() async {
+    final me = _currentUserPubkey;
+    try {
+      final snapshot = await _nostrOrderService.fetchAvailableSnapshot();
+      if (me != _currentUserPubkey) return; // trocou de conta no meio
+      final fresh = snapshot.where((o) =>
+          o.amount > 0 &&
+          o.status == 'pending' &&
+          !_acceptedElsewhereIds.contains(o.id) &&
+          !_orders.any((mine) => mine.id == o.id) &&
+          !_availableOrdersForProvider.any((a) => a.id == o.id)).toList();
+      if (fresh.isEmpty) return;
+      _availableOrdersForProvider = [...fresh, ..._availableOrdersForProvider];
+      broLog('⚡ snapshot: ${fresh.length} ordem(ns) na lista antes dos relays');
+      _immediateNotify();
+    } catch (e) {
+      broLog('⚠️ snapshot rápido falhou (sync completo segue): $e');
+    }
+  }
+
   // R5c: hooks de teste (@visibleForTesting) — mesmo padrão dos hooks do
   // NostrOrderService (R5b). Não alteram nenhum caminho de produção.
   /// v964: injeta a chave privada para o teste de NIP-44 real (T2).
@@ -2862,6 +2888,9 @@ class OrderProvider with ChangeNotifier {
         return s.contains('Failed host lookup') || s.contains('errno = 7');
       }
 
+      // A lista não espera relay nenhum: snapshot na tela já, resto por trás.
+      unawaited(publishAvailableSnapshot());
+
       // CORRE�?�?��?�?O v1.0.129: Pre-fetch status updates para que estejam em cache
       // ANTES das 3 buscas paralelas. Sem isso, as 3 fun�?§�?µes chamam
       // _fetchAllOrderStatusUpdates simultaneamente, criando 18+ conex�?µes WebSocket
@@ -3029,6 +3058,7 @@ class OrderProvider with ChangeNotifier {
           broLog('v983: checagem de aceites em lote falhou (fail-open): $e');
         }
       }
+      _acceptedElsewhereIds = acceptedElsewhere;
       if (acceptedElsewhere.isNotEmpty) {
         broLog('v697: ${acceptedElsewhere.length} ordem(ns) já com aceite — fora das Disponíveis');
       }
@@ -3151,6 +3181,8 @@ class OrderProvider with ChangeNotifier {
           );
           
           if (existingInOrders != null) {
+            // Snapshot não traz o dono: ordem MINHA não é "disponível" pra mim.
+            if (existingInOrders.userPubkey == _currentUserPubkey) continue;
             // Ordem j�?¡ existe - N�?�?O adicionar �?  lista de dispon�?­veis
             const protectedStatuses = ['accepted', 'awaiting_confirmation', 'completed', 'liquidated', 'cancelled', 'disputed'];
             if (protectedStatuses.contains(existingInOrders.status)) {
@@ -4495,6 +4527,7 @@ class OrderProvider with ChangeNotifier {
         broLog('⏱️ [ACCEPT] v802 pre-check corrida: ${precheckSw.elapsedMilliseconds}ms');
         if (existingProvider != null && existingProvider != providerPubkey) {
           _error = 'Ordem já foi aceita por outro bro';
+          _lastAcceptWasRaceLost = true; // tela mostra "outro levou", não "falha ao publicar"
           broLog('🚫 [acceptOrderAsProvider] RACE: ordem já aceita por ${existingProvider.substring(0, 8)}');
           _availableOrdersForProvider.removeWhere((o) => o.id == orderId);
           _isLoading = false;
@@ -6980,6 +7013,34 @@ class OrderProvider with ChangeNotifier {
     } catch (e) {
       return null;
     }
+  }
+
+  /// Ordem para a tela do provedor (ex.: toque no aviso com a lista vazia).
+  /// Memória primeiro; senão snapshot HTTP e relay AO MESMO TEMPO, vale o
+  /// primeiro que achar. [getOrder] só pergunta ao relay e espera o mais lento.
+  Future<Map<String, dynamic>?> getOrderForProvider(String orderId) async {
+    Map<String, dynamic>? inMemory() {
+      for (final o in [..._orders, ..._availableOrdersForProvider]) {
+        if (o.id == orderId) return o.toJson();
+      }
+      return null;
+    }
+
+    final cached = inMemory();
+    if (cached != null) return cached;
+
+    final found = Completer<Map<String, dynamic>?>();
+    void offer(Map<String, dynamic>? order) {
+      if (order != null && !found.isCompleted) found.complete(order);
+    }
+
+    unawaited(Future.wait([
+      publishAvailableSnapshot().then((_) => offer(inMemory())),
+      getOrder(orderId).then(offer),
+    ]).then((_) {
+      if (!found.isCompleted) found.complete(null);
+    }));
+    return found.future;
   }
 
   // Get order (alias para fetchOrder)

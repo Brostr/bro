@@ -4,6 +4,7 @@ import '../l10n/app_localizations.dart';
 import '../models/notification_item.dart';
 import '../models/order.dart';
 import '../providers/order_provider.dart';
+import '../services/notification_service.dart';
 import 'provider_order_detail_screen.dart';
 import 'user_order_detail_screen.dart';
 
@@ -76,6 +77,10 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
       } catch (_) {}
     }
     if (order == null) {
+      if (n.type == 'new_order') {
+        NotificationService().openNewOrder(orderId);
+        return;
+      }
       // Sem ordem local, navega via rota /order-status que aceita orderId.
       Navigator.pushNamed(context, '/order-status',
           arguments: {'orderId': orderId});

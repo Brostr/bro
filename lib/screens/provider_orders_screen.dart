@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:bro_app/services/log_utils.dart';
@@ -169,6 +170,7 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
   bool _isLoading = false;
   bool _isSyncingNostr = false;
   bool _hasCollateral = false;
+  bool _tierLoaded = false; // sem o tier os cards apareceriam como bloqueados
   String? _error;
   int _lastOrderCount = 0;
   String? _currentPubkey;
@@ -212,6 +214,7 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       // pede dado fresco.
       context.read<OrderProvider>().forceProviderHistoryForV983();
 
+      _orderProviderRef?.addListener(_onProviderOrdersChanged);
       _loadOrders();
       _startOrdersPolling(); // Iniciar polling de ordens
     });
@@ -382,6 +385,20 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
   Future<void> _recordProviderCredits(List<Map<String, dynamic>> orders) =>
       _creditRecorder.record(orders);
   
+  /// Mostra ordens novas assim que o provider as publica (snapshot HTTP ou
+  /// onRealtimeNewOrder), sem esperar o fim do sync nem o próximo ciclo de 45s.
+  void _onProviderOrdersChanged() {
+    if (!mounted) return;
+    final shown = _availableOrders.map((o) => o['id']).toSet();
+    final current = _orderProviderRef!.availableOrdersForProvider
+        .where((o) =>
+            (o.status == 'pending' || o.status == 'payment_received') &&
+            _passesMethodFilter(o.billType))
+        .map((o) => o.id)
+        .toSet();
+    if (!setEquals(shown, current)) _loadOrdersFromProvider();
+  }
+
   /// Handler para mudança de aba - usa dados locais (sem resync Nostr)
   void _onTabChanged() {
     if (_tabController.indexIsChanging) return;
@@ -397,6 +414,7 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
 
   @override
   void dispose() {
+    _orderProviderRef?.removeListener(_onProviderOrdersChanged);
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     _ordersUpdateTimer?.cancel(); // Cancelar timer de atualização
@@ -465,6 +483,15 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
       final collateralService = LocalCollateralService();
       final breezProvider = context.read<BreezProvider>();
       final orderProvider = context.read<OrderProvider>();
+
+      // Lista e tier carregam juntos: o saldo da carteira não atrasa a lista.
+      //
+      // v983 [N1]: o sync não busca mais o histórico do provedor a cada ciclo
+      // (o resultado era descartado e o fallback de relay de 38-50 s podia
+      // sobrepor). Quem precisa de dado fresco é esta tela - no pull-to-refresh
+      // e na ativação do tier.
+      if (isRefresh) orderProvider.forceProviderHistoryForV983();
+      final syncDone = orderProvider.fetchOrders(forProvider: true);
       
       // v652: carregar o TIER imediatamente do armazenamento LOCAL, SEM esperar
       // o sync pesado do Nostr. O tier fica salvo localmente — não precisa do
@@ -482,17 +509,11 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
         walletBalance: walletBalance,
         committedSats: committedSats,
       );
-      if (mounted) setState(() {}); // tier ativo IMEDIATAMENTE
+      if (mounted) setState(() => _tierLoaded = true); // tier ativo IMEDIATAMENTE
       
       // Sync pesado do Nostr roda em background e atualiza a lista quando terminar.
       // NÃO bloqueia a ativação do tier.
-      //
-      // v983 [N1]: o sync não busca mais o histórico do provedor a cada ciclo
-      // (o resultado era descartado e o fallback de relay de 38-50 s podia
-      // sobrepor). Quem precisa de dado fresco é esta tela - no pull-to-refresh
-      // e na ativação do tier.
-      if (isRefresh) orderProvider.forceProviderHistoryForV983();
-      await orderProvider.fetchOrders(forProvider: true);
+      await syncDone;
 
       // v999: o aviso de "Tier ajustado" só sai agora, com o status das ordens
       // já sincronizado e o saldo relido (antes saía no initialize, com dados
@@ -796,10 +817,12 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
   /// em vez de bloquear todas as abas. Assim "Minhas" e "Estatísticas" ficam acessíveis.
   Widget _buildAvailableOrdersTabWithChecks(CollateralProvider collateralProvider) {
     final l = AppLocalizations.of(context)!;
-    // v227: Mostrar sync spinner SEMPRE que estiver sincronizando
-    // Isso evita mostrar "Garantia Necessária" antes do sync terminar
-    // (porque _hasCollateral só é atualizado DEPOIS do sync)
-    if (_isLoading || _isSyncingNostr) {
+    // Spinner de tela cheia só enquanto NÃO há o que mostrar. Com ordem na
+    // lista e tier carregado, o provedor já pode aceitar; o sync segue por
+    // trás com uma barra fina no topo. (v227: sem ordens, o spinner continua
+    // evitando "Garantia Necessária" antes da hora.)
+    final canShowList = _tierLoaded && _availableOrders.isNotEmpty;
+    if ((_isLoading || _isSyncingNostr) && !canShowList) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -834,6 +857,12 @@ class _ProviderOrdersScreenState extends State<ProviderOrdersScreen> with Single
     return Column(
       children: [
         _buildMethodFilterBar(),
+        if (_isSyncingNostr)
+          const LinearProgressIndicator(
+            minHeight: 2,
+            color: Color(0xFFFF6B6B),
+            backgroundColor: Color(0xFF2A2A2A),
+          ),
         Expanded(
           child: RefreshIndicator(
             onRefresh: () => _loadOrders(isRefresh: true),

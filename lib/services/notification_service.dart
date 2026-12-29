@@ -101,6 +101,10 @@ class NotificationService {
     if (!orderPrefixes.contains(prefix)) return;
     final orderId = payload.substring(prefix.length + 1).trim();
     if (orderId.isEmpty) return;
+    if (prefix == 'new_order') {
+      openNewOrder(orderId);
+      return;
+    }
     final nav = broNavigatorKey.currentState;
     if (nav == null) {
       broLog('⚠️ v809: navigatorKey indisponível — tap de notificação sem navegação');
@@ -108,6 +112,17 @@ class NotificationService {
     }
     broLog('👆 v809: navegando para /order-status ($orderId) via tap de notificação');
     nav.pushNamed('/order-status', arguments: {'orderId': orderId});
+  }
+
+  /// Abre a tela de aceite de uma "nova ordem" (visão do provedor).
+  /// /order-status é a tela do COMPRADOR e não tem o botão de aceitar.
+  void openNewOrder(String orderId) {
+    final nav = broNavigatorKey.currentState;
+    if (orderId.isEmpty || nav == null) {
+      broLog('⚠️ aviso de nova ordem sem navegação (nav=${nav != null})');
+      return;
+    }
+    nav.pushNamed('/provider-order-detail', arguments: {'orderId': orderId});
   }
 
   /// Notifica que uma ordem foi aceita por um Bro

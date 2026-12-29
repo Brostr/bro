@@ -646,6 +646,9 @@ void main() async {
         if (orderId.isNotEmpty && subtype.isNotEmpty) {
           OrderRealtimeService().onOrderPush?.call(orderId, subtype);
         }
+        if (subtype == 'new_order') {
+          NotificationService().openNewOrder(orderId);
+        }
       }
     });
     } // if (firebaseReady)
@@ -679,6 +682,22 @@ void main() async {
       hasSeenOnboarding: hasSeenOnboarding,
       localeProvider: localeProvider,
       bootOrderProvider: _bootOrderProvider));
+
+  if (isLoggedIn && firebaseReady) unawaited(_openNewOrderFromColdStart());
+}
+
+/// App estava FECHADO e o usuário tocou no aviso de nova ordem: o toque não
+/// passa pelo onMessageOpenedApp, só pelo getInitialMessage.
+Future<void> _openNewOrderFromColdStart() async {
+  try {
+    final message = await FirebaseMessaging.instance.getInitialMessage();
+    if (message == null || message.data['subtype'] != 'new_order') return;
+    final orderId = message.data['order_id']?.toString() ?? '';
+    await WidgetsBinding.instance.endOfFrame; // Navigator montado
+    NotificationService().openNewOrder(orderId);
+  } catch (e) {
+    broLog('[FCM] cold start sem aviso inicial: $e');
+  }
 }
 
 /// Retry an async action with exponential backoff (fire-and-forget safe)
@@ -1743,10 +1762,14 @@ class BroApp extends StatelessWidget {
                       const ProviderEducationScreen(),
                   '/provider-collateral': (context) => ProviderCollateralScreen(
                       providerId: NostrService().publicKey ?? ''),
-                  '/provider-order-detail': (context) =>
-                      ProviderOrderDetailScreen(
-                          orderId: 'temp',
-                          providerId: NostrService().publicKey ?? ''),
+                  '/provider-order-detail': (context) {
+                    final args = ModalRoute.of(context)?.settings.arguments;
+                    return ProviderOrderDetailScreen(
+                        orderId: (args is Map ? args['orderId'] : null)
+                                ?.toString() ??
+                            '',
+                        providerId: NostrService().publicKey ?? '');
+                  },
                   '/provider-balance': (context) =>
                       const ProviderBalanceScreen(),
                   '/platform-balance': (context) =>
