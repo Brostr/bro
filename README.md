@@ -7,6 +7,21 @@
   A peer-to-peer protocol for exchanging Bitcoin (Lightning) for fiat payments, built on Nostr.
 </p>
 
+> [!IMPORTANT]
+> **Desenvolvimento em pausa**
+>
+> O desenvolvimento de novas features, homologação de coordenadores e funcionalidade do Bro está pausado por enquanto. Reforçamos a segurança do app para manter os saques de usuários para outros endereços Lightning, contudo novas ordens e aceites foram descontinuados da nova versão frente a ataques tentando interceptar transações nos relays Nostr. Os sats dos usuários continuam disponíveis para saque. Para sacar, atualize o app, sem desinstalar, e realize o saque para o endereço Lightning de sua preferência.
+>
+> Esperamos retornar os serviços em breve.
+>
+> ---
+>
+> **Development is paused**
+>
+> Development of new features, coordinator approval and Bro functionality is paused for now. We strengthened the app's security so users can keep withdrawing to other Lightning addresses. However, new orders and acceptances were discontinued in the new version because of attacks trying to intercept transactions on Nostr relays. Users' sats remain available for withdrawal. To withdraw, update the app without uninstalling it, then send your sats to the Lightning address of your choice.
+>
+> We hope to bring the services back soon.
+
 
 <p align="center">
   <a href="https://testflight.apple.com/join/rkHbPQ94">
